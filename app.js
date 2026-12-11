@@ -6,6 +6,7 @@ const playbackVideo = document.getElementById("playback-video");
 const statusBar = document.getElementById("status-bar");
 const btnSwitchCam = document.getElementById("btn-switch-cam");
 const btnRecord = document.getElementById("btn-record");
+const btnStopAnalysis = document.getElementById("btn-stop-analysis");
 const fileUpload = document.getElementById("file-upload");
 const countdownOverlay = document.getElementById("countdown-overlay");
 const recBadge = document.getElementById("rec-badge");
@@ -24,11 +25,15 @@ const handednessSelect = document.getElementById("handedness-select");
 const clubSelect = document.getElementById("club-select");
 
 let currentStream = null;
-let facingMode = "user"; // "user" = caméra avant par défaut, "environment" = arrière
+let facingMode = "user";
 let poseLandmarker = null;
 let mediaRecorder = null;
 let recordedChunks = [];
-let pendingVideoUrl = null; // Stocke temporairement la vidéo avant confirmation
+let pendingVideoUrl = null;
+
+// Contrôle d'annulation de l'analyse
+let isAnalysisCancelled = false;
+let currentAbortController = null;
 
 // Initialisation
 async function init() {
@@ -63,9 +68,7 @@ async function startCamera() {
     currentStream.getTracks().forEach(track => track.stop());
   }
 
-  playbackVideo.classList.add("hidden");
-  cameraVideo.classList.remove("hidden");
-  document.getElementById("framing-guide").classList.remove("hidden");
+  resetToCameraView();
 
   if (facingMode === "user") {
     cameraVideo.classList.add("mirror");
@@ -86,6 +89,16 @@ async function startCamera() {
   } catch (err) {
     statusBar.textContent = "Erreur accès caméra : " + err.message;
   }
+}
+
+function resetToCameraView() {
+  playbackVideo.pause();
+  playbackVideo.classList.add("hidden");
+  cameraVideo.classList.remove("hidden");
+  document.getElementById("framing-guide").classList.remove("hidden");
+  btnStopAnalysis.classList.add("hidden");
+  btnRecord.disabled = false;
+  btnSwitchCam.disabled = false;
 }
 
 // Basculer caméra avant / arrière
@@ -128,19 +141,17 @@ function startRecording() {
     btnRecord.disabled = false;
     const blob = new Blob(recordedChunks, { type: mimeType });
     
-    // Libérer l'ancienne vidéo temporaire si elle existe
     if (pendingVideoUrl) {
       URL.revokeObjectURL(pendingVideoUrl);
     }
     pendingVideoUrl = URL.createObjectURL(blob);
 
-    // Afficher l'aperçu en boucle et ouvrir la fenêtre de confirmation
     cameraVideo.classList.add("hidden");
     document.getElementById("framing-guide").classList.add("hidden");
     playbackVideo.classList.remove("hidden");
     playbackVideo.loop = true;
     playbackVideo.src = pendingVideoUrl;
-    playbackVideo.play();
+    playbackVideo.play().catch(() => {});
 
     statusBar.textContent = "Capture terminée. En attente de confirmation...";
     reviewModal.classList.remove("hidden");
@@ -150,7 +161,6 @@ function startRecording() {
   recBadge.classList.remove("hidden");
   statusBar.textContent = "Enregistrement en cours (6 sec)... Fais ton swing !";
 
-  // Arrêt automatique après 6 secondes
   setTimeout(() => {
     if (mediaRecorder.state === "recording") {
       mediaRecorder.stop();
@@ -170,17 +180,23 @@ btnConfirmSend.addEventListener("click", () => {
 
 btnRetryCapture.addEventListener("click", () => {
   reviewModal.classList.add("hidden");
-  playbackVideo.pause();
-  playbackVideo.loop = false;
   if (pendingVideoUrl) {
     URL.revokeObjectURL(pendingVideoUrl);
     pendingVideoUrl = null;
   }
-  // Réafficher la caméra en direct
-  playbackVideo.classList.add("hidden");
-  cameraVideo.classList.remove("hidden");
-  document.getElementById("framing-guide").classList.remove("hidden");
+  resetToCameraView();
   statusBar.textContent = "Prêt pour un nouvel essai.";
+});
+
+// Bouton Stopper l'analyse
+btnStopAnalysis.addEventListener("click", () => {
+  isAnalysisCancelled = true;
+  if (currentAbortController) {
+    currentAbortController.abort();
+    currentAbortController = null;
+  }
+  resetToCameraView();
+  statusBar.textContent = "🛑 Analyse interrompue.";
 });
 
 // 4. Import vidéo depuis la galerie
@@ -189,30 +205,85 @@ fileUpload.addEventListener("change", (e) => {
   if (!file) return;
   const videoUrl = URL.createObjectURL(file);
   playbackVideo.loop = false;
+  // Réinitialiser l'input pour pouvoir réimporter le même fichier si besoin
+  fileUpload.value = "";
   processVideo(videoUrl);
 });
 
+// Utilitaire fiable pour déplacer la tête de lecture vidéo sur Android/iOS
+function seekVideo(videoEl, timeInSeconds) {
+  return new Promise((resolve) => {
+    let resolved = false;
+    const done = () => {
+      if (!resolved) {
+        resolved = true;
+        videoEl.removeEventListener("seeked", done);
+        resolve();
+      }
+    };
+    videoEl.addEventListener("seeked", done);
+    videoEl.currentTime = timeInSeconds;
+    // Sécurité anti-blocage si le navigateur ne déclenche pas 'seeked'
+    setTimeout(done, 300);
+  });
+}
+
 // 5. Extraction du squelette image par image
 async function processVideo(videoUrl) {
-  statusBar.textContent = "Analyse biomécanique en cours...";
+  if (!poseLandmarker) {
+    statusBar.textContent = "Attends la fin du chargement du modèle IA...";
+    return;
+  }
+
+  isAnalysisCancelled = false;
+  btnStopAnalysis.classList.remove("hidden");
+  btnRecord.disabled = true;
+  btnSwitchCam.disabled = true;
+
+  statusBar.textContent = "Chargement de la vidéo...";
   cameraVideo.classList.add("hidden");
   document.getElementById("framing-guide").classList.add("hidden");
   playbackVideo.classList.remove("hidden");
-  playbackVideo.src = videoUrl;
 
+  playbackVideo.src = videoUrl;
+  playbackVideo.load();
+
+  // Attendre que les données vidéo soient réellement décodées (correctif mobile)
   await new Promise((resolve) => {
-    playbackVideo.onloadedmetadata = () => resolve();
+    if (playbackVideo.readyState >= 2) {
+      resolve();
+    } else {
+      playbackVideo.onloadeddata = () => resolve();
+      setTimeout(resolve, 2000);
+    }
   });
 
+  // Amorçage rapide lecture/pause pour débloquer le décodage matériel sur Android
+  try {
+    await playbackVideo.play();
+    playbackVideo.pause();
+  } catch (e) {
+    // Ignorer si l'autoplay est bloqué, le seek fonctionnera quand même
+  }
+
   const duration = playbackVideo.duration;
-  const step = 0.04;
+  if (!duration || isNaN(duration) || duration === Infinity) {
+    statusBar.textContent = "Impossible de lire la durée de cette vidéo.";
+    resetToCameraView();
+    return;
+  }
+
+  const step = 0.05; // Analyse toutes les 50 ms
   const framesData = [];
 
   for (let time = 0; time < duration; time += step) {
-    playbackVideo.currentTime = time;
-    await new Promise((resolve) => {
-      playbackVideo.onseeked = () => resolve();
-    });
+    if (isAnalysisCancelled) return;
+
+    const progress = Math.min(100, Math.round((time / duration) * 100));
+    statusBar.textContent = `Analyse biomécanique en cours... (${progress}%)`;
+
+    await seekVideo(playbackVideo, time);
+    if (isAnalysisCancelled) return;
 
     const startTimeMs = performance.now();
     const result = poseLandmarker.detectForVideo(playbackVideo, startTimeMs);
@@ -224,17 +295,22 @@ async function processVideo(videoUrl) {
     }
   }
 
-  if (framesData.length < 10) {
+  if (isAnalysisCancelled) return;
+
+  if (framesData.length < 8) {
     statusBar.textContent = "Aucun golfeur détecté clairement. Vérifie le cadrage.";
+    resetToCameraView();
     return;
   }
 
-  analyzeSwingPhases(framesData);
+  await analyzeSwingPhases(framesData);
 }
 
 // 6. Découpage des phases du swing et calculs d'angles
 async function analyzeSwingPhases(framesData) {
-  const addressFrame = framesData[Math.min(5, framesData.length - 1)];
+  if (isAnalysisCancelled) return;
+
+  const addressFrame = framesData[Math.min(4, framesData.length - 1)];
 
   let topIndex = 0;
   let minWristY = 1.0;
@@ -264,6 +340,8 @@ async function analyzeSwingPhases(framesData) {
   const imgTop = await drawKeyframe(topFrame, "canvas-top");
   const imgImpact = await drawKeyframe(impactFrame, "canvas-impact");
 
+  if (isAnalysisCancelled) return;
+
   document.getElementById("metrics-address").textContent = `Buste: ${addressMetrics.spineAngle}°`;
   document.getElementById("metrics-top").textContent = `Bras av.: ${topMetrics.leadArmAngle}°`;
   document.getElementById("metrics-impact").textContent = `Buste: ${impactMetrics.spineAngle}°`;
@@ -275,6 +353,12 @@ async function analyzeSwingPhases(framesData) {
     { address: addressMetrics, top: topMetrics, impact: impactMetrics },
     [imgAddress, imgTop, imgImpact]
   );
+
+  if (!isAnalysisCancelled) {
+    btnStopAnalysis.classList.add("hidden");
+    btnRecord.disabled = false;
+    btnSwitchCam.disabled = false;
+  }
 }
 
 function computeMetrics(lm) {
@@ -303,15 +387,12 @@ function calculateAngle(a, b, c) {
 }
 
 async function drawKeyframe(frameData, canvasId) {
-  playbackVideo.currentTime = frameData.time;
-  await new Promise((resolve) => {
-    playbackVideo.onseeked = () => resolve();
-  });
+  await seekVideo(playbackVideo, frameData.time);
 
   const canvas = document.getElementById(canvasId);
   const ctx = canvas.getContext("2d");
-  canvas.width = playbackVideo.videoWidth;
-  canvas.height = playbackVideo.videoHeight;
+  canvas.width = playbackVideo.videoWidth || 720;
+  canvas.height = playbackVideo.videoHeight || 1280;
 
   ctx.drawImage(playbackVideo, 0, 0, canvas.width, canvas.height);
 
@@ -337,7 +418,7 @@ async function drawKeyframe(frameData, canvasId) {
   return canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
 }
 
-// 7. Appel à l'API Google Gemini
+// 7. Appel à l'API Google Gemini (Modèle gemini-3.5-flash-lite)
 async function askGeminiCoach(metrics, base64Images) {
   const apiKey = localStorage.getItem("gemini_api_key");
   if (!apiKey) {
@@ -346,6 +427,7 @@ async function askGeminiCoach(metrics, base64Images) {
   }
 
   aiFeedback.textContent = "Le coach analyse tes images et tes angles...";
+  currentAbortController = new AbortController();
 
   const hand = handednessSelect.value === "right" ? "Droitier" : "Gaucher";
   const club = clubSelect.value;
@@ -366,10 +448,11 @@ Sois direct, encourageant et concis.`;
 
   try {
     const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: currentAbortController.signal,
         body: JSON.stringify({
           contents: [
             {
@@ -393,7 +476,13 @@ Sois direct, encourageant et concis.`;
       statusBar.textContent = "Diagnostic prêt !";
     }
   } catch (err) {
-    aiFeedback.textContent = "Erreur réseau : " + err.message;
+    if (err.name === "AbortError") {
+      aiFeedback.textContent = "Analyse annulée par l'utilisateur.";
+    } else {
+      aiFeedback.textContent = "Erreur réseau : " + err.message;
+    }
+  } finally {
+    currentAbortController = null;
   }
 }
 

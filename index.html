@@ -68,7 +68,7 @@
   <main>
     <div class="camera-container">
       <video id="camera-stream" autoplay playsinline muted></video>
-      <video id="playback-video" class="hidden" playsinline muted></video>
+      <video id="playback-video" class="hidden" playsinline muted preload="auto"></video>
       
       <!-- Gabarit de cadrage visuel -->
       <div id="framing-guide" class="overlay-guide">
@@ -87,6 +87,7 @@
 
     <!-- Contrôles principaux -->
     <div class="controls">
+      <button id="btn-stop-analysis" class="danger-btn hidden">🛑 Stopper l'analyse</button>
       <button id="btn-switch-cam" class="secondary-btn">🔄 Caméra Avant/Arrière</button>
       <button id="btn-record" class="primary-btn">🎬 Filmer (Retardateur 7s)</button>
       <label for="file-upload" class="secondary-btn file-label">

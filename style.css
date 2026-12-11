@@ -265,3 +265,14 @@ button, .file-label {
 .hidden {
   display: none !important;
 }
+
+.danger-btn {
+  background-color: var(--danger);
+  color: #ffffff;
+  width: 100%;
+  font-weight: bold;
+}
+
+.danger-btn:active {
+  opacity: 0.85;
+}
