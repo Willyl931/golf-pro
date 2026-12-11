@@ -418,7 +418,7 @@ async function drawKeyframe(frameData, canvasId) {
   return canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
 }
 
-// 7. Appel à l'API Google Gemini (Modèle gemini-3.5-flash-lite)
+// 7. Appel à l'API Google Gemini avec bascule automatique en cas de surcharge (503)
 async function askGeminiCoach(metrics, base64Images) {
   const apiKey = localStorage.getItem("gemini_api_key");
   if (!apiKey) {
@@ -426,7 +426,6 @@ async function askGeminiCoach(metrics, base64Images) {
     return;
   }
 
-  aiFeedback.textContent = "Le coach analyse tes images et tes angles...";
   currentAbortController = new AbortController();
 
   const hand = handednessSelect.value === "right" ? "Droitier" : "Gaucher";
@@ -446,34 +445,67 @@ Consignes strictes de réponse :
 3. Donne 1 ou 2 exercices simples et immédiats à faire au practice pour corriger cela.
 Sois direct, encourageant et concis.`;
 
-  try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: currentAbortController.signal,
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: prompt },
-                { inline_data: { mime_type: "image/jpeg", data: base64Images[0] } },
-                { inline_data: { mime_type: "image/jpeg", data: base64Images[1] } },
-                { inline_data: { mime_type: "image/jpeg", data: base64Images[2] } }
-              ]
-            }
-          ]
-        })
-      }
-    );
+  // Liste des modèles par ordre de priorité (bascule auto si l'un est saturé)
+  const modelsToTry = [
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro"
+  ];
 
-    const data = await response.json();
-    if (data.error) {
-      aiFeedback.textContent = "Erreur API Gemini : " + data.error.message;
-    } else {
-      aiFeedback.textContent = data.candidates[0].content.parts[0].text;
-      statusBar.textContent = "Diagnostic prêt !";
+  const requestBody = JSON.stringify({
+    contents: [
+      {
+        parts: [
+          { text: prompt },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[0] } },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[1] } },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[2] } }
+        ]
+      }
+    ]
+  });
+
+  try {
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const model = modelsToTry[i];
+      aiFeedback.textContent = `Le coach analyse tes images (modèle : ${model})...`;
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: currentAbortController.signal,
+          body: requestBody
+        }
+      );
+
+      const data = await response.json();
+
+      // Si succès, on affiche et on quitte la boucle
+      if (!data.error && data.candidates && data.candidates.length > 0) {
+        aiFeedback.textContent = data.candidates[0].content.parts[0].text;
+        statusBar.textContent = "Diagnostic prêt !";
+        return;
+      }
+
+      // Si erreur de surcharge (503 / high demand) ou modèle indisponible, on tente le suivant
+      const errMsg = data.error ? data.error.message : "Erreur inconnue";
+      const isOverloaded =
+        response.status === 503 ||
+        response.status === 429 ||
+        errMsg.toLowerCase().includes("high demand") ||
+        errMsg.toLowerCase().includes("overloaded");
+
+      if (isOverloaded && i < modelsToTry.length - 1) {
+        aiFeedback.textContent = `${model} est saturé, bascule automatique sur ${modelsToTry[i + 1]}...`;
+        await new Promise((r) => setTimeout(r, 1500)); // Pause de 1,5 sec avant retry
+        continue;
+      }
+
+      // Si c'est une autre erreur (ex: clé API invalide) ou que tous les modèles ont échoué
+      aiFeedback.textContent = "Erreur API Gemini : " + errMsg;
+      return;
     }
   } catch (err) {
     if (err.name === "AbortError") {
