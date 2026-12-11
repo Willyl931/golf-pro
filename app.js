@@ -613,7 +613,7 @@ async function analyzeSwingPhases(rawFrames) {
   document.getElementById("metrics-finish").textContent = `Buste: ${finishMetrics.spineAngle}°`;
 
   resultsSection.classList.remove("hidden");
-  statusBar.textContent = "Analyse biomécanique terminée ! Consultation du Coach IA...";
+  statusBar.textContent = "Analyse biomécanique terminée ! Consultation du Coach Butch Harmon...";
 
   await askGeminiCoach(
     { address: addressMetrics, top: topMetrics, impact: impactMetrics, finish: finishMetrics },
@@ -830,7 +830,7 @@ RÈGLES STRICTES DE FORMATAGE :
       if (isAnalysisCancelled) return;
 
       const model = modelsToTry[i];
-      aiFeedback.textContent = `Le coach analyse tes 4 images (modèle : ${model})...`;
+      aiFeedback.textContent = `Butch Harmon analyse tes 4 images (modèle : ${model})...`;
 
       const response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
