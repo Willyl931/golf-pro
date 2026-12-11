@@ -431,19 +431,34 @@ async function askGeminiCoach(metrics, base64Images) {
   const hand = handednessSelect.value === "right" ? "Droitier" : "Gaucher";
   const club = clubSelect.value;
 
-  const prompt = `Tu es un coach de golf professionnel certifié PGA et TPI.
-Analyse ces 3 images clés d'un swing de golf (1: Adresse, 2: Sommet du backswing, 3: Impact) avec le squelette biomécanique superposé.
+  const prompt = `Tu es un coach de golf professionnel.
+Analyse ces 3 images clés d'un swing de golf (1: Adresse, 2: Sommet du backswing, 3: Impact) avec le squelette superposé.
 Profil du joueur : ${hand}, club utilisé : ${club}.
-Données biomécaniques mesurées :
+Données mesurées :
 - Inclinaison du buste à l'adresse : ${metrics.address.spineAngle}°
 - Inclinaison du buste à l'impact : ${metrics.impact.spineAngle}° (Différence : ${metrics.impact.spineAngle - metrics.address.spineAngle}°)
 - Angle du bras avant au sommet du backswing : ${metrics.top.leadArmAngle}°
 
-Consignes strictes de réponse :
-1. Identifie uniquement les 2 défauts posturaux ou dynamiques les plus prioritaires visibles sur les images et les chiffres.
-2. Explique brièvement leur impact concret sur la trajectoire de balle (slice, hook, top, gratte).
-3. Donne 1 ou 2 exercices simples et immédiats à faire au practice pour corriger cela.
-Sois direct, encourageant et concis.`;
+RÈGLES STRICTES DE FORMATAGE :
+- Ne fais AUCUNE phrase d'introduction ni de conclusion (pas de "Bonjour", pas de "En tant que coach", pas de "Voici tes priorités"). Commence directement par le point 1.
+- N'utilise JAMAIS de Markdown (aucun #, aucun *, aucun symbole LaTeX $).
+- Utilise UNIQUEMENT des balises HTML simples (<div class="point-card">, <h3>, <p>, <strong>) en respectant EXACTEMENT ce modèle pour les 2 défauts prioritaires :
+
+<div class="point-card">
+  <h3>1. [Titre court du défaut]</h3>
+  <p><strong>Le problème :</strong> [Description claire]</p>
+  <p><strong>La cause :</strong> [Explication biomécanique]</p>
+  <p><strong>Impact sur la balle :</strong> [Ex: Slice, top, gratte et pourquoi]</p>
+  <p><strong>Comment le corriger :</strong> [1 exercice concret et simple au practice]</p>
+</div>
+
+<div class="point-card">
+  <h3>2. [Titre court du défaut]</h3>
+  <p><strong>Le problème :</strong> [Description claire]</p>
+  <p><strong>La cause :</strong> [Explication biomécanique]</p>
+  <p><strong>Impact sur la balle :</strong> [Ex: Slice, top, gratte et pourquoi]</p>
+  <p><strong>Comment le corriger :</strong> [1 exercice concret et simple au practice]</p>
+</div>`;
 
   // Liste des modèles par ordre de priorité (bascule auto si l'un est saturé)
   const modelsToTry = [
@@ -484,8 +499,8 @@ Sois direct, encourageant et concis.`;
 
       // Si succès, on affiche et on quitte la boucle
       if (!data.error && data.candidates && data.candidates.length > 0) {
-        aiFeedback.textContent = data.candidates[0].content.parts[0].text;
-        statusBar.textContent = "Diagnostic prêt !";
+      const cleanHtml = data.candidates[0].content.parts[0].text.replace(/```html|```/g, "").trim();
+      aiFeedback.innerHTML = cleanHtml;
         return;
       }
 
