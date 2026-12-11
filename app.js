@@ -12,6 +12,11 @@ const recBadge = document.getElementById("rec-badge");
 const resultsSection = document.getElementById("results-section");
 const aiFeedback = document.getElementById("ai-feedback");
 
+// Modale de validation post-capture
+const reviewModal = document.getElementById("review-modal");
+const btnConfirmSend = document.getElementById("btn-confirm-send");
+const btnRetryCapture = document.getElementById("btn-retry-capture");
+
 // Paramètres
 const settingsModal = document.getElementById("settings-modal");
 const apiKeyInput = document.getElementById("api-key-input");
@@ -23,10 +28,10 @@ let facingMode = "user"; // "user" = caméra avant par défaut, "environment" = 
 let poseLandmarker = null;
 let mediaRecorder = null;
 let recordedChunks = [];
+let pendingVideoUrl = null; // Stocke temporairement la vidéo avant confirmation
 
 // Initialisation
 async function init() {
-  // Charger les paramètres sauvegardés
   apiKeyInput.value = localStorage.getItem("gemini_api_key") || "";
   handednessSelect.value = localStorage.getItem("golf_handedness") || "right";
   clubSelect.value = localStorage.getItem("golf_club") || "Fer 7";
@@ -62,7 +67,6 @@ async function startCamera() {
   cameraVideo.classList.remove("hidden");
   document.getElementById("framing-guide").classList.remove("hidden");
 
-  // Appliquer l'effet miroir visuel UNIQUEMENT pour la caméra avant
   if (facingMode === "user") {
     cameraVideo.classList.add("mirror");
   } else {
@@ -90,11 +94,11 @@ btnSwitchCam.addEventListener("click", () => {
   startCamera();
 });
 
-// 3. Enregistrement avec retardateur de 5 secondes
+// 3. Enregistrement avec retardateur de 7 secondes
 btnRecord.addEventListener("click", () => {
   if (!currentStream) return;
   btnRecord.disabled = true;
-  let seconds = 5;
+  let seconds = 7;
   countdownOverlay.textContent = seconds;
   countdownOverlay.classList.remove("hidden");
 
@@ -112,7 +116,6 @@ btnRecord.addEventListener("click", () => {
 
 function startRecording() {
   recordedChunks = [];
-  // Détection du format supporté (MP4 sur iOS, WebM sur Android)
   const mimeType = MediaRecorder.isTypeSupported("video/mp4") ? "video/mp4" : "video/webm";
   mediaRecorder = new MediaRecorder(currentStream, { mimeType });
 
@@ -124,8 +127,23 @@ function startRecording() {
     recBadge.classList.add("hidden");
     btnRecord.disabled = false;
     const blob = new Blob(recordedChunks, { type: mimeType });
-    const videoUrl = URL.createObjectURL(blob);
-    processVideo(videoUrl);
+    
+    // Libérer l'ancienne vidéo temporaire si elle existe
+    if (pendingVideoUrl) {
+      URL.revokeObjectURL(pendingVideoUrl);
+    }
+    pendingVideoUrl = URL.createObjectURL(blob);
+
+    // Afficher l'aperçu en boucle et ouvrir la fenêtre de confirmation
+    cameraVideo.classList.add("hidden");
+    document.getElementById("framing-guide").classList.add("hidden");
+    playbackVideo.classList.remove("hidden");
+    playbackVideo.loop = true;
+    playbackVideo.src = pendingVideoUrl;
+    playbackVideo.play();
+
+    statusBar.textContent = "Capture terminée. En attente de confirmation...";
+    reviewModal.classList.remove("hidden");
   };
 
   mediaRecorder.start();
@@ -140,11 +158,37 @@ function startRecording() {
   }, 6000);
 }
 
+// Actions de la fenêtre de confirmation post-capture
+btnConfirmSend.addEventListener("click", () => {
+  reviewModal.classList.add("hidden");
+  playbackVideo.pause();
+  playbackVideo.loop = false;
+  if (pendingVideoUrl) {
+    processVideo(pendingVideoUrl);
+  }
+});
+
+btnRetryCapture.addEventListener("click", () => {
+  reviewModal.classList.add("hidden");
+  playbackVideo.pause();
+  playbackVideo.loop = false;
+  if (pendingVideoUrl) {
+    URL.revokeObjectURL(pendingVideoUrl);
+    pendingVideoUrl = null;
+  }
+  // Réafficher la caméra en direct
+  playbackVideo.classList.add("hidden");
+  cameraVideo.classList.remove("hidden");
+  document.getElementById("framing-guide").classList.remove("hidden");
+  statusBar.textContent = "Prêt pour un nouvel essai.";
+});
+
 // 4. Import vidéo depuis la galerie
 fileUpload.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file) return;
   const videoUrl = URL.createObjectURL(file);
+  playbackVideo.loop = false;
   processVideo(videoUrl);
 });
 
@@ -161,7 +205,7 @@ async function processVideo(videoUrl) {
   });
 
   const duration = playbackVideo.duration;
-  const step = 0.04; // Analyse toutes les 40 ms (~25 images/sec)
+  const step = 0.04;
   const framesData = [];
 
   for (let time = 0; time < duration; time += step) {
@@ -175,8 +219,6 @@ async function processVideo(videoUrl) {
 
     if (result.landmarks && result.landmarks.length > 0) {
       const lm = result.landmarks[0];
-      // Moyenne de la hauteur Y des deux poignets (15 = gauche, 16 = droit)
-      // Note : sur un écran, Y=0 est en haut, Y=1 est en bas
       const wristY = (lm[15].y + lm[16].y) / 2;
       framesData.push({ time, landmarks: lm, wristY });
     }
@@ -192,10 +234,8 @@ async function processVideo(videoUrl) {
 
 // 6. Découpage des phases du swing et calculs d'angles
 async function analyzeSwingPhases(framesData) {
-  // Adresse : moyenne des premières images
   const addressFrame = framesData[Math.min(5, framesData.length - 1)];
 
-  // Sommet du Backswing (Top) : point où wristY est MINIMUM (le plus haut à l'écran)
   let topIndex = 0;
   let minWristY = 1.0;
   for (let i = 0; i < framesData.length; i++) {
@@ -206,7 +246,6 @@ async function analyzeSwingPhases(framesData) {
   }
   const topFrame = framesData[topIndex];
 
-  // Impact : point où wristY redevient MAXIMUM (le plus bas) APRÈS le sommet
   let impactIndex = topIndex;
   let maxWristY = 0.0;
   for (let i = topIndex; i < framesData.length; i++) {
@@ -217,12 +256,10 @@ async function analyzeSwingPhases(framesData) {
   }
   const impactFrame = framesData[impactIndex];
 
-  // Calculs des angles clés
   const addressMetrics = computeMetrics(addressFrame.landmarks);
   const topMetrics = computeMetrics(topFrame.landmarks);
   const impactMetrics = computeMetrics(impactFrame.landmarks);
 
-  // Dessiner les 3 images clés
   const imgAddress = await drawKeyframe(addressFrame, "canvas-address");
   const imgTop = await drawKeyframe(topFrame, "canvas-top");
   const imgImpact = await drawKeyframe(impactFrame, "canvas-impact");
@@ -234,27 +271,22 @@ async function analyzeSwingPhases(framesData) {
   resultsSection.classList.remove("hidden");
   statusBar.textContent = "Analyse terminée ! Consultation du Coach IA...";
 
-  // Envoyer au Coach IA Gemini
   await askGeminiCoach(
     { address: addressMetrics, top: topMetrics, impact: impactMetrics },
     [imgAddress, imgTop, imgImpact]
   );
 }
 
-// Calculs géométriques (Angles en degrés)
 function computeMetrics(lm) {
   const isRightHanded = handednessSelect.value === "right";
 
-  // Milieu des épaules (11, 12) et milieu des hanches (23, 24)
   const midShoulder = { x: (lm[11].x + lm[12].x) / 2, y: (lm[11].y + lm[12].y) / 2 };
   const midHip = { x: (lm[23].x + lm[24].x) / 2, y: (lm[23].y + lm[24].y) / 2 };
 
-  // Inclinaison du buste par rapport à la verticale
   const dx = Math.abs(midShoulder.x - midHip.x);
   const dy = Math.abs(midHip.y - midShoulder.y);
   const spineAngle = Math.round((Math.atan2(dx, dy) * 180) / Math.PI);
 
-  // Angle du bras avant (Épaule - Coude - Poignet)
   const shoulder = isRightHanded ? lm[11] : lm[12];
   const elbow = isRightHanded ? lm[13] : lm[14];
   const wrist = isRightHanded ? lm[15] : lm[16];
@@ -270,7 +302,6 @@ function calculateAngle(a, b, c) {
   return angle;
 }
 
-// Dessiner l'image + squelette sur un canvas et retourner le JPEG base64
 async function drawKeyframe(frameData, canvasId) {
   playbackVideo.currentTime = frameData.time;
   await new Promise((resolve) => {
@@ -284,14 +315,13 @@ async function drawKeyframe(frameData, canvasId) {
 
   ctx.drawImage(playbackVideo, 0, 0, canvas.width, canvas.height);
 
-  // Dessiner les segments principaux du corps
   const lm = frameData.landmarks;
   const connections = [
-    [11, 12], [11, 23], [12, 24], [23, 24], // Tronc
-    [11, 13], [13, 15], // Bras gauche
-    [12, 14], [14, 16], // Bras droit
-    [23, 25], [25, 27], // Jambe gauche
-    [24, 26], [26, 28]  // Jambe droite
+    [11, 12], [11, 23], [12, 24], [23, 24],
+    [11, 13], [13, 15],
+    [12, 14], [14, 16],
+    [23, 25], [25, 27],
+    [24, 26], [26, 28]
   ];
 
   ctx.strokeStyle = "#10b981";
@@ -304,7 +334,6 @@ async function drawKeyframe(frameData, canvasId) {
     ctx.stroke();
   });
 
-  // Exporter en JPEG compressé (base64 sans en-tête)
   return canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
 }
 

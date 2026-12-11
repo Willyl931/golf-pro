@@ -14,11 +14,11 @@
 
   <!-- En-tête -->
   <header>
-    <h1>⛳ Golf Pro</h1>
+    <h1>⛳ Golf AI Coach</h1>
     <button id="btn-settings" class="icon-btn" title="Clé API">⚙️</button>
   </header>
 
-  <!-- Modale Paramètres (Clé API Gemini + Latéralité) -->
+  <!-- Modale Paramètres (Clé API Gemini + Latéralité + Clubs) -->
   <div id="settings-modal" class="modal hidden">
     <div class="modal-content">
       <h2>Paramètres du Coach</h2>
@@ -33,15 +33,33 @@
 
       <label for="club-select">Club utilisé :</label>
       <select id="club-select">
-        <option value="Fer 7">Fer 7</option>
-        <option value="Driver">Driver</option>
-        <option value="Wedge">Wedge</option>
+        <option value="Fer 5">Fer 5</option>
+        <option value="Fer 7" selected>Fer 7</option>
+        <option value="Fer 8">Fer 8</option>
+        <option value="Fer 9">Fer 9</option>
+        <option value="Sandwedge (SW)">Sandwedge (SW)</option>
+        <option value="Wedge (PW/GW/LW)">Wedge (PW/GW/LW)</option>
         <option value="Hybride / Bois">Hybride / Bois</option>
+        <option value="Driver">Driver</option>
       </select>
 
       <div class="modal-actions">
         <button id="btn-save-settings" class="primary-btn">Sauvegarder</button>
         <button id="btn-close-settings" class="secondary-btn">Fermer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modale de confirmation après capture vidéo -->
+  <div id="review-modal" class="modal hidden">
+    <div class="modal-content">
+      <h2>✅ Capture terminée !</h2>
+      <p style="font-size: 0.9rem; color: #94a3b8;">
+        Souhaites-tu transmettre ce swing pour l'analyse biomécanique et IA, ou refaire la prise ?
+      </p>
+      <div class="modal-actions">
+        <button id="btn-confirm-send" class="primary-btn">🚀 Transmettre</button>
+        <button id="btn-retry-capture" class="secondary-btn">🔄 Réessayer</button>
       </div>
     </div>
   </div>
@@ -58,8 +76,8 @@
         <div class="ball-marker">⚪ Balle</div>
       </div>
 
-      <!-- Compte à rebours géant -->
-      <div id="countdown-overlay" class="countdown hidden">5</div>
+      <!-- Compte à rebours géant (7 secondes) -->
+      <div id="countdown-overlay" class="countdown hidden">7</div>
       <!-- Indicateur d'enregistrement -->
       <div id="rec-badge" class="rec-badge hidden">● REC</div>
     </div>
@@ -70,7 +88,7 @@
     <!-- Contrôles principaux -->
     <div class="controls">
       <button id="btn-switch-cam" class="secondary-btn">🔄 Caméra Avant/Arrière</button>
-      <button id="btn-record" class="primary-btn">🎬 Filmer (Retardateur 5s)</button>
+      <button id="btn-record" class="primary-btn">🎬 Filmer (Retardateur 7s)</button>
       <label for="file-upload" class="secondary-btn file-label">
         📁 Importer vidéo
         <input type="file" id="file-upload" accept="video/*" hidden />
@@ -102,7 +120,7 @@
 
       <!-- Diagnostic du Coach IA -->
       <div class="coach-box">
-        <h2>🧠 Diagnostic du Coach</h2>
+        <h2>🧠 Diagnostic du Coach IA</h2>
         <div id="ai-feedback" class="ai-content">En attente d'analyse...</div>
       </div>
     </section>
