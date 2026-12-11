@@ -30,10 +30,22 @@ let poseLandmarker = null;
 let mediaRecorder = null;
 let recordedChunks = [];
 let pendingVideoUrl = null;
+let importedVideoUrl = null;
 
 // Contrôle d'annulation de l'analyse
 let isAnalysisCancelled = false;
 let currentAbortController = null;
+
+// Connexions anatomiques MediaPipe Pose pour le dessin du squelette
+const POSE_CONNECTIONS = [
+  [11, 12], // Épaules
+  [11, 13], [13, 15], // Bras gauche
+  [12, 14], [14, 16], // Bras droit
+  [11, 23], [12, 24], // Flancs
+  [23, 24], // Bassin
+  [23, 25], [25, 27], // Jambe gauche
+  [24, 26], [26, 28]  // Jambe droite
+];
 
 // Initialisation
 async function init() {
@@ -47,22 +59,26 @@ async function init() {
 
 // 1. Charger MediaPipe Pose Landmarker (modèle FULL pour un suivi précis des bras)
 async function initMediaPipe() {
-  statusBar.textContent = "Chargement du modèle IA de posture haute précision...";
-  const vision = await FilesetResolver.forVisionTasks(
-    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-  );
-  poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
-    baseOptions: {
-      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
-      delegate: "GPU"
-    },
-    runningMode: "VIDEO",
-    numPoses: 1,
-    minPoseDetectionConfidence: 0.5,
-    minPosePresenceConfidence: 0.5,
-    minTrackingConfidence: 0.5
-  });
-  statusBar.textContent = "Modèle prêt !";
+  try {
+    statusBar.textContent = "Chargement du modèle IA de posture haute précision...";
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+    poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.5,
+      minPosePresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+    statusBar.textContent = "Modèle prêt !";
+  } catch (err) {
+    statusBar.textContent = "Erreur chargement modèle IA : " + err.message;
+  }
 }
 
 // 2. Démarrer la caméra (Avant ou Arrière)
@@ -114,6 +130,7 @@ btnSwitchCam.addEventListener("click", () => {
 btnRecord.addEventListener("click", () => {
   if (!currentStream) return;
   btnRecord.disabled = true;
+  btnSwitchCam.disabled = true;
   let seconds = 7;
   countdownOverlay.textContent = seconds;
   countdownOverlay.classList.remove("hidden");
@@ -130,10 +147,22 @@ btnRecord.addEventListener("click", () => {
   }, 1000);
 });
 
+function getSupportedMimeType() {
+  const types = [
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm",
+    "video/mp4"
+  ];
+  return types.find(type => MediaRecorder.isTypeSupported(type)) || "";
+}
+
 function startRecording() {
   recordedChunks = [];
-  const mimeType = MediaRecorder.isTypeSupported("video/mp4") ? "video/mp4" : "video/webm";
-  mediaRecorder = new MediaRecorder(currentStream, { mimeType });
+  const mimeType = getSupportedMimeType();
+  mediaRecorder = mimeType
+    ? new MediaRecorder(currentStream, { mimeType })
+    : new MediaRecorder(currentStream);
 
   mediaRecorder.ondataavailable = (e) => {
     if (e.data.size > 0) recordedChunks.push(e.data);
@@ -142,7 +171,9 @@ function startRecording() {
   mediaRecorder.onstop = () => {
     recBadge.classList.add("hidden");
     btnRecord.disabled = false;
-    const blob = new Blob(recordedChunks, { type: mimeType });
+    btnSwitchCam.disabled = false;
+    const blobType = mediaRecorder.mimeType || mimeType || "video/webm";
+    const blob = new Blob(recordedChunks, { type: blobType });
     
     if (pendingVideoUrl) {
       URL.revokeObjectURL(pendingVideoUrl);
@@ -165,7 +196,7 @@ function startRecording() {
   statusBar.textContent = "Enregistrement en cours (6 sec)... Fais ton swing !";
 
   setTimeout(() => {
-    if (mediaRecorder.state === "recording") {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
       mediaRecorder.stop();
     }
   }, 6000);
@@ -206,15 +237,20 @@ btnStopAnalysis.addEventListener("click", () => {
 fileUpload.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const videoUrl = URL.createObjectURL(file);
+  if (importedVideoUrl) {
+    URL.revokeObjectURL(importedVideoUrl);
+  }
+  importedVideoUrl = URL.createObjectURL(file);
   playbackVideo.loop = false;
-  // Réinitialiser l'input pour pouvoir réimporter le même fichier si besoin
   fileUpload.value = "";
-  processVideo(videoUrl);
+  processVideo(importedVideoUrl);
 });
 
 // Utilitaire fiable pour déplacer la tête de lecture vidéo sur Android/iOS
 function seekVideo(videoEl, timeInSeconds) {
+  if (Math.abs(videoEl.currentTime - timeInSeconds) < 0.001) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     let resolved = false;
     const done = () => {
@@ -226,7 +262,6 @@ function seekVideo(videoEl, timeInSeconds) {
     };
     videoEl.addEventListener("seeked", done);
     videoEl.currentTime = timeInSeconds;
-    // Sécurité anti-blocage si le navigateur ne déclenche pas 'seeked'
     setTimeout(done, 300);
   });
 }
@@ -243,67 +278,156 @@ async function processVideo(videoUrl) {
   btnRecord.disabled = true;
   btnSwitchCam.disabled = true;
 
-  statusBar.textContent = "Chargement de la vidéo...";
-  cameraVideo.classList.add("hidden");
-  document.getElementById("framing-guide").classList.add("hidden");
-  playbackVideo.classList.remove("hidden");
-
-  playbackVideo.src = videoUrl;
-  playbackVideo.load();
-
-  await new Promise((resolve) => {
-    if (playbackVideo.readyState >= 2) {
-      resolve();
-    } else {
-      playbackVideo.onloadeddata = () => resolve();
-      setTimeout(resolve, 2000);
-    }
-  });
-
   try {
-    await playbackVideo.play();
-    playbackVideo.pause();
-  } catch (e) {}
+    statusBar.textContent = "Chargement de la vidéo...";
+    cameraVideo.classList.add("hidden");
+    document.getElementById("framing-guide").classList.add("hidden");
+    playbackVideo.classList.remove("hidden");
 
-  const duration = playbackVideo.duration;
-  if (!duration || isNaN(duration) || duration === Infinity) {
-    statusBar.textContent = "Impossible de lire la durée de cette vidéo.";
-    resetToCameraView();
-    return;
+    playbackVideo.src = videoUrl;
+    playbackVideo.load();
+
+    await new Promise((resolve) => {
+      if (playbackVideo.readyState >= 2) {
+        resolve();
+      } else {
+        playbackVideo.onloadeddata = () => resolve();
+        setTimeout(resolve, 2000);
+      }
+    });
+
+    try {
+      await playbackVideo.play();
+      playbackVideo.pause();
+    } catch (e) {}
+
+    const duration = playbackVideo.duration;
+    if (!duration || isNaN(duration) || duration === Infinity) {
+      statusBar.textContent = "Impossible de lire la durée de cette vidéo.";
+      resetToCameraView();
+      return;
+    }
+
+    const step = 0.025; // 40 images/seconde pour ne pas rater l'impact rapide
+    const framesData = [];
+
+    for (let time = 0; time < duration; time += step) {
+      if (isAnalysisCancelled) return;
+
+      const progress = Math.min(100, Math.round((time / duration) * 100));
+      statusBar.textContent = `Analyse biomécanique en cours... (${progress}%)`;
+
+      await seekVideo(playbackVideo, time);
+      if (isAnalysisCancelled) return;
+
+      const startTimeMs = performance.now();
+      const result = poseLandmarker.detectForVideo(playbackVideo, startTimeMs);
+
+      if (result.landmarks && result.landmarks.length > 0) {
+        const lm = result.landmarks[0];
+        const wristY = (lm[15].y + lm[16].y) / 2;
+        const wristX = (lm[15].x + lm[16].x) / 2;
+        framesData.push({ time, landmarks: lm, wristY, wristX });
+      }
+    }
+
+    if (isAnalysisCancelled) return;
+
+    if (framesData.length < 12) {
+      statusBar.textContent = "Aucun golfeur détecté clairement. Vérifie le cadrage.";
+      resetToCameraView();
+      return;
+    }
+
+    await analyzeSwingPhases(framesData);
+  } catch (err) {
+    if (!isAnalysisCancelled) {
+      statusBar.textContent = "Erreur lors de l'analyse vidéo : " + err.message;
+      resetToCameraView();
+    }
   }
+}
 
-  const step = 0.025; // 40 images/seconde pour ne pas rater l'impact rapide
-  const framesData = [];
+// Calcul de l'angle ABC en degrés (sommet en B)
+function calculateJointAngle(a, b, c) {
+  const abX = a.x - b.x;
+  const abY = a.y - b.y;
+  const cbX = c.x - b.x;
+  const cbY = c.y - b.y;
 
-  for (let time = 0; time < duration; time += step) {
-    if (isAnalysisCancelled) return;
+  const dot = abX * cbX + abY * cbY;
+  const magAB = Math.hypot(abX, abY);
+  const magCB = Math.hypot(cbX, cbY);
 
-    const progress = Math.min(100, Math.round((time / duration) * 100));
-    statusBar.textContent = `Analyse biomécanique en cours... (${progress}%)`;
+  if (magAB === 0 || magCB === 0) return 0;
+  const cosAngle = Math.max(-1, Math.min(1, dot / (magAB * magCB)));
+  return Math.round(Math.acos(cosAngle) * (180 / Math.PI));
+}
 
-    await seekVideo(playbackVideo, time);
-    if (isAnalysisCancelled) return;
+// Calcul des métriques biomécaniques à partir des points MediaPipe
+function computeMetrics(lm) {
+  // Inclinaison du buste par rapport à la verticale (milieu hanches -> milieu épaules)
+  const midHipX = (lm[23].x + lm[24].x) / 2;
+  const midHipY = (lm[23].y + lm[24].y) / 2;
+  const midShoulderX = (lm[11].x + lm[12].x) / 2;
+  const midShoulderY = (lm[11].y + lm[12].y) / 2;
 
-    const startTimeMs = performance.now();
-    const result = poseLandmarker.detectForVideo(playbackVideo, startTimeMs);
+  const dx = midShoulderX - midHipX;
+  const dy = midHipY - midShoulderY; // Positif vers le haut
+  const spineAngle = Math.round(Math.abs(Math.atan2(dx, dy) * (180 / Math.PI)));
 
-    if (result.landmarks && result.landmarks.length > 0) {
-      const lm = result.landmarks[0];
-      const wristY = (lm[15].y + lm[16].y) / 2;
-      const wristX = (lm[15].x + lm[16].x) / 2;
-      framesData.push({ time, landmarks: lm, wristY, wristX });
+  // Angle du bras avant (bras gauche pour un droitier, bras droit pour un gaucher)
+  const isRightHanded = handednessSelect.value === "right";
+  const shoulder = isRightHanded ? lm[11] : lm[12];
+  const elbow = isRightHanded ? lm[13] : lm[14];
+  const wrist = isRightHanded ? lm[15] : lm[16];
+  const leadArmAngle = calculateJointAngle(shoulder, elbow, wrist);
+
+  return { spineAngle, leadArmAngle };
+}
+
+// Dessiner l'image clé + squelette sur le canvas et retourner l'image en Base64
+async function drawKeyframe(frame, canvasId) {
+  await seekVideo(playbackVideo, frame.time);
+
+  const canvas = document.getElementById(canvasId);
+  const width = playbackVideo.videoWidth || 360;
+  const height = playbackVideo.videoHeight || 640;
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(playbackVideo, 0, 0, width, height);
+
+  const lm = frame.landmarks;
+  const lineWidth = Math.max(2, Math.round(width / 140));
+  const pointRadius = Math.max(3, Math.round(width / 90));
+
+  // Tracer les segments du squelette
+  ctx.strokeStyle = "#10b981";
+  ctx.lineWidth = lineWidth;
+  for (const [i, j] of POSE_CONNECTIONS) {
+    if (lm[i] && lm[j]) {
+      ctx.beginPath();
+      ctx.moveTo(lm[i].x * width, lm[i].y * height);
+      ctx.lineTo(lm[j].x * width, lm[j].y * height);
+      ctx.stroke();
     }
   }
 
-  if (isAnalysisCancelled) return;
-
-  if (framesData.length < 12) {
-    statusBar.textContent = "Aucun golfeur détecté clairement. Vérifie le cadrage.";
-    resetToCameraView();
-    return;
+  // Tracer les articulations principales
+  const keyJoints = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+  ctx.fillStyle = "#facc15";
+  for (const idx of keyJoints) {
+    if (lm[idx]) {
+      ctx.beginPath();
+      ctx.arc(lm[idx].x * width, lm[idx].y * height, pointRadius, 0, 2 * Math.PI);
+      ctx.fill();
+    }
   }
 
-  await analyzeSwingPhases(framesData);
+  // Retourner uniquement les données Base64 brutes pour l'API Gemini
+  return canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
 }
 
 // 6. Découpage précis des 4 phases (Adresse, Top, Impact, Finish)
@@ -318,7 +442,8 @@ async function analyzeSwingPhases(framesData) {
   // 2. Sommet du Backswing (Top) : point où wristY est le plus haut (valeur Y minimale)
   let topIndex = addressIndex;
   let minWristY = 1.0;
-  for (let i = addressIndex; i < framesData.length - 5; i++) {
+  const maxTopSearchIndex = Math.max(addressIndex + 1, framesData.length - 5);
+  for (let i = addressIndex; i < maxTopSearchIndex; i++) {
     if (framesData[i].wristY < minWristY) {
       minWristY = framesData[i].wristY;
       topIndex = i;
@@ -326,8 +451,7 @@ async function analyzeSwingPhases(framesData) {
   }
   const topFrame = framesData[topIndex];
 
-  // 3. Impact : recherche dans les 0.6s suivant le Top (descente dure ~0.25s à 0.35s)
-  // On cherche le moment où les poignets repassent au niveau de l'adresse à vitesse maximale
+  // 3. Impact : recherche dans les 0.65s suivant le Top
   const maxSearchTime = framesData[topIndex].time + 0.65;
   let impactIndex = Math.min(topIndex + 4, framesData.length - 1);
   let bestImpactScore = -Infinity;
@@ -335,14 +459,11 @@ async function analyzeSwingPhases(framesData) {
   for (let i = topIndex + 2; i < framesData.length; i++) {
     if (framesData[i].time > maxSearchTime) break;
 
-    // Proximité verticale avec la hauteur des mains à l'adresse
     const heightDiff = Math.abs(framesData[i].wristY - addressWristY);
-    // Vitesse de déplacement des poignets entre l'image précédente et suivante
     const prev = framesData[Math.max(0, i - 1)];
     const next = framesData[Math.min(framesData.length - 1, i + 1)];
     const speed = Math.hypot(next.wristX - prev.wristX, next.wristY - prev.wristY);
 
-    // Score combinant hauteur d'adresse + vitesse élevée (évite de prendre le follow-through)
     const score = speed * 2.5 - heightDiff * 3.0;
     if (score > bestImpactScore) {
       bestImpactScore = score;
@@ -408,13 +529,15 @@ async function askGeminiCoach(metrics, base64Images) {
 
   const hand = handednessSelect.value === "right" ? "Droitier" : "Gaucher";
   const club = clubSelect.value;
+  const spineDiff = metrics.impact.spineAngle - metrics.address.spineAngle;
+  const formattedDiff = spineDiff >= 0 ? `+${spineDiff}°` : `${spineDiff}°`;
 
   const prompt = `Tu es un coach de golf professionnel.
 Analyse ces 4 images clés d'un swing de golf (1: Adresse, 2: Sommet du backswing, 3: Impact, 4: Finish) avec le squelette superposé.
 Profil du joueur : ${hand}, club utilisé : ${club}.
 Données mesurées :
 - Inclinaison du buste à l'adresse : ${metrics.address.spineAngle}°
-- Inclinaison du buste à l'impact : ${metrics.impact.spineAngle}° (Différence : ${metrics.impact.spineAngle - metrics.address.spineAngle}°)
+- Inclinaison du buste à l'impact : ${metrics.impact.spineAngle}° (Différence : ${formattedDiff})
 - Angle du bras avant au sommet du backswing : ${metrics.top.leadArmAngle}°
 - Inclinaison du buste au finish : ${metrics.finish.spineAngle}°
 
@@ -440,7 +563,7 @@ RÈGLES STRICTES DE FORMATAGE :
 </div>`;
 
   const modelsToTry = [
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-3-flash-preview",
     "gemini-2.5-pro"
   ];
@@ -461,6 +584,8 @@ RÈGLES STRICTES DE FORMATAGE :
 
   try {
     for (let i = 0; i < modelsToTry.length; i++) {
+      if (isAnalysisCancelled) return;
+
       const model = modelsToTry[i];
       aiFeedback.textContent = `Le coach analyse tes 4 images (modèle : ${model})...`;
 
@@ -484,91 +609,20 @@ RÈGLES STRICTES DE FORMATAGE :
       }
 
       const errMsg = data.error ? data.error.message : "Erreur inconnue";
-      const isOverloaded =
+      const canFallback =
         response.status === 503 ||
         response.status === 429 ||
+        response.status === 404 ||
         errMsg.toLowerCase().includes("high demand") ||
-        errMsg.toLowerCase().includes("overloaded");
+        errMsg.toLowerCase().includes("overloaded") ||
+        errMsg.toLowerCase().includes("not found");
 
-      if (isOverloaded && i < modelsToTry.length - 1) {
-        aiFeedback.textContent = `${model} est saturé, bascule automatique sur ${modelsToTry[i + 1]}...`;
+      if (canFallback && i < modelsToTry.length - 1) {
+        aiFeedback.textContent = `${model} indisponible, bascule automatique sur ${modelsToTry[i + 1]}...`;
         await new Promise((r) => setTimeout(r, 1500));
         continue;
       }
 
-      aiFeedback.textContent = "Erreur API Gemini : " + errMsg;
-      return;
-    }
-  } catch (err) {
-    if (err.name === "AbortError") {
-      aiFeedback.textContent = "Analyse annulée par l'utilisateur.";
-    } else {
-      aiFeedback.textContent = "Erreur réseau : " + err.message;
-    }
-  } finally {
-    currentAbortController = null;
-  }
-}
-
-  // Liste des modèles par ordre de priorité (bascule auto si l'un est saturé)
-  const modelsToTry = [
-    "gemini-3.5-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-2.5-pro"
-  ];
-
-  const requestBody = JSON.stringify({
-    contents: [
-      {
-        parts: [
-          { text: prompt },
-          { inline_data: { mime_type: "image/jpeg", data: base64Images[0] } },
-          { inline_data: { mime_type: "image/jpeg", data: base64Images[1] } },
-          { inline_data: { mime_type: "image/jpeg", data: base64Images[2] } }
-        ]
-      }
-    ]
-  });
-
-  try {
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const model = modelsToTry[i];
-      aiFeedback.textContent = `Le coach analyse tes images (modèle : ${model})...`;
-
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: currentAbortController.signal,
-          body: requestBody
-        }
-      );
-
-      const data = await response.json();
-
-      // Si succès, on affiche et on quitte la boucle
-      if (!data.error && data.candidates && data.candidates.length > 0) {
-      const cleanHtml = data.candidates[0].content.parts[0].text.replace(/```html|```/g, "").trim();
-      aiFeedback.innerHTML = cleanHtml;
-        return;
-      }
-
-      // Si erreur de surcharge (503 / high demand) ou modèle indisponible, on tente le suivant
-      const errMsg = data.error ? data.error.message : "Erreur inconnue";
-      const isOverloaded =
-        response.status === 503 ||
-        response.status === 429 ||
-        errMsg.toLowerCase().includes("high demand") ||
-        errMsg.toLowerCase().includes("overloaded");
-
-      if (isOverloaded && i < modelsToTry.length - 1) {
-        aiFeedback.textContent = `${model} est saturé, bascule automatique sur ${modelsToTry[i + 1]}...`;
-        await new Promise((r) => setTimeout(r, 1500)); // Pause de 1,5 sec avant retry
-        continue;
-      }
-
-      // Si c'est une autre erreur (ex: clé API invalide) ou que tous les modèles ont échoué
       aiFeedback.textContent = "Erreur API Gemini : " + errMsg;
       return;
     }
