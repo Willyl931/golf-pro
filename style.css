@@ -76,16 +76,18 @@ video {
 }
 
 .guide-box {
-  width: 75%;
-  height: 75%;
-  border: 2px dashed rgba(16, 185, 129, 0.6);
+  width: 78%;
+  height: 78%;
+  border: 4px dashed #10b981;
   border-radius: 16px;
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 8px;
-  color: rgba(255, 255, 255, 0.8);
-  font-size: 0.85rem;
+  padding-top: 10px;
+  color: #ffffff;
+  font-weight: bold;
+  font-size: 0.9rem;
+  background-color: rgba (16, 185, 129, 0.05);
 }
 
 .ball-marker {
@@ -182,8 +184,8 @@ button, .file-label {
 
 .keyframes-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
   margin-bottom: 20px;
 }
 

@@ -45,19 +45,22 @@ async function init() {
   await startCamera();
 }
 
-// 1. Charger MediaPipe Pose Landmarker sur GPU
+// 1. Charger MediaPipe Pose Landmarker (modèle FULL pour un suivi précis des bras)
 async function initMediaPipe() {
-  statusBar.textContent = "Chargement du modèle IA de posture...";
+  statusBar.textContent = "Chargement du modèle IA de posture haute précision...";
   const vision = await FilesetResolver.forVisionTasks(
     "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
   );
   poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
     baseOptions: {
-      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
       delegate: "GPU"
     },
     runningMode: "VIDEO",
-    numPoses: 1
+    numPoses: 1,
+    minPoseDetectionConfidence: 0.5,
+    minPosePresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5
   });
   statusBar.textContent = "Modèle prêt !";
 }
@@ -228,7 +231,7 @@ function seekVideo(videoEl, timeInSeconds) {
   });
 }
 
-// 5. Extraction du squelette image par image
+// 5. Extraction du squelette image par image (échantillonnage fin 25 ms)
 async function processVideo(videoUrl) {
   if (!poseLandmarker) {
     statusBar.textContent = "Attends la fin du chargement du modèle IA...";
@@ -248,7 +251,6 @@ async function processVideo(videoUrl) {
   playbackVideo.src = videoUrl;
   playbackVideo.load();
 
-  // Attendre que les données vidéo soient réellement décodées (correctif mobile)
   await new Promise((resolve) => {
     if (playbackVideo.readyState >= 2) {
       resolve();
@@ -258,13 +260,10 @@ async function processVideo(videoUrl) {
     }
   });
 
-  // Amorçage rapide lecture/pause pour débloquer le décodage matériel sur Android
   try {
     await playbackVideo.play();
     playbackVideo.pause();
-  } catch (e) {
-    // Ignorer si l'autoplay est bloqué, le seek fonctionnera quand même
-  }
+  } catch (e) {}
 
   const duration = playbackVideo.duration;
   if (!duration || isNaN(duration) || duration === Infinity) {
@@ -273,7 +272,7 @@ async function processVideo(videoUrl) {
     return;
   }
 
-  const step = 0.05; // Analyse toutes les 50 ms
+  const step = 0.025; // 40 images/seconde pour ne pas rater l'impact rapide
   const framesData = [];
 
   for (let time = 0; time < duration; time += step) {
@@ -291,13 +290,14 @@ async function processVideo(videoUrl) {
     if (result.landmarks && result.landmarks.length > 0) {
       const lm = result.landmarks[0];
       const wristY = (lm[15].y + lm[16].y) / 2;
-      framesData.push({ time, landmarks: lm, wristY });
+      const wristX = (lm[15].x + lm[16].x) / 2;
+      framesData.push({ time, landmarks: lm, wristY, wristX });
     }
   }
 
   if (isAnalysisCancelled) return;
 
-  if (framesData.length < 8) {
+  if (framesData.length < 12) {
     statusBar.textContent = "Aucun golfeur détecté clairement. Vérifie le cadrage.";
     resetToCameraView();
     return;
@@ -306,15 +306,19 @@ async function processVideo(videoUrl) {
   await analyzeSwingPhases(framesData);
 }
 
-// 6. Découpage des phases du swing et calculs d'angles
+// 6. Découpage précis des 4 phases (Adresse, Top, Impact, Finish)
 async function analyzeSwingPhases(framesData) {
   if (isAnalysisCancelled) return;
 
-  const addressFrame = framesData[Math.min(4, framesData.length - 1)];
+  // 1. Adresse : position stable au début (environ 10% de la vidéo)
+  const addressIndex = Math.min(Math.floor(framesData.length * 0.1), framesData.length - 1);
+  const addressFrame = framesData[addressIndex];
+  const addressWristY = addressFrame.wristY;
 
-  let topIndex = 0;
+  // 2. Sommet du Backswing (Top) : point où wristY est le plus haut (valeur Y minimale)
+  let topIndex = addressIndex;
   let minWristY = 1.0;
-  for (let i = 0; i < framesData.length; i++) {
+  for (let i = addressIndex; i < framesData.length - 5; i++) {
     if (framesData[i].wristY < minWristY) {
       minWristY = framesData[i].wristY;
       topIndex = i;
@@ -322,36 +326,67 @@ async function analyzeSwingPhases(framesData) {
   }
   const topFrame = framesData[topIndex];
 
-  let impactIndex = topIndex;
-  let maxWristY = 0.0;
-  for (let i = topIndex; i < framesData.length; i++) {
-    if (framesData[i].wristY > maxWristY) {
-      maxWristY = framesData[i].wristY;
+  // 3. Impact : recherche dans les 0.6s suivant le Top (descente dure ~0.25s à 0.35s)
+  // On cherche le moment où les poignets repassent au niveau de l'adresse à vitesse maximale
+  const maxSearchTime = framesData[topIndex].time + 0.65;
+  let impactIndex = Math.min(topIndex + 4, framesData.length - 1);
+  let bestImpactScore = -Infinity;
+
+  for (let i = topIndex + 2; i < framesData.length; i++) {
+    if (framesData[i].time > maxSearchTime) break;
+
+    // Proximité verticale avec la hauteur des mains à l'adresse
+    const heightDiff = Math.abs(framesData[i].wristY - addressWristY);
+    // Vitesse de déplacement des poignets entre l'image précédente et suivante
+    const prev = framesData[Math.max(0, i - 1)];
+    const next = framesData[Math.min(framesData.length - 1, i + 1)];
+    const speed = Math.hypot(next.wristX - prev.wristX, next.wristY - prev.wristY);
+
+    // Score combinant hauteur d'adresse + vitesse élevée (évite de prendre le follow-through)
+    const score = speed * 2.5 - heightDiff * 3.0;
+    if (score > bestImpactScore) {
+      bestImpactScore = score;
       impactIndex = i;
     }
   }
   const impactFrame = framesData[impactIndex];
 
+  // 4. Finish : point le plus haut des poignets APRÈS l'impact
+  let finishIndex = Math.min(impactIndex + 5, framesData.length - 1);
+  let minFinishWristY = 1.0;
+  for (let i = impactIndex + 2; i < framesData.length; i++) {
+    if (framesData[i].wristY < minFinishWristY) {
+      minFinishWristY = framesData[i].wristY;
+      finishIndex = i;
+    }
+  }
+  const finishFrame = framesData[finishIndex];
+
+  // Calculs des métriques
   const addressMetrics = computeMetrics(addressFrame.landmarks);
   const topMetrics = computeMetrics(topFrame.landmarks);
   const impactMetrics = computeMetrics(impactFrame.landmarks);
+  const finishMetrics = computeMetrics(finishFrame.landmarks);
 
+  // Dessiner les 4 images clés
   const imgAddress = await drawKeyframe(addressFrame, "canvas-address");
   const imgTop = await drawKeyframe(topFrame, "canvas-top");
   const imgImpact = await drawKeyframe(impactFrame, "canvas-impact");
+  const imgFinish = await drawKeyframe(finishFrame, "canvas-finish");
 
   if (isAnalysisCancelled) return;
 
   document.getElementById("metrics-address").textContent = `Buste: ${addressMetrics.spineAngle}°`;
   document.getElementById("metrics-top").textContent = `Bras av.: ${topMetrics.leadArmAngle}°`;
   document.getElementById("metrics-impact").textContent = `Buste: ${impactMetrics.spineAngle}°`;
+  document.getElementById("metrics-finish").textContent = `Buste: ${finishMetrics.spineAngle}°`;
 
   resultsSection.classList.remove("hidden");
   statusBar.textContent = "Analyse terminée ! Consultation du Coach IA...";
 
   await askGeminiCoach(
-    { address: addressMetrics, top: topMetrics, impact: impactMetrics },
-    [imgAddress, imgTop, imgImpact]
+    { address: addressMetrics, top: topMetrics, impact: impactMetrics, finish: finishMetrics },
+    [imgAddress, imgTop, imgImpact, imgFinish]
   );
 
   if (!isAnalysisCancelled) {
@@ -361,64 +396,7 @@ async function analyzeSwingPhases(framesData) {
   }
 }
 
-function computeMetrics(lm) {
-  const isRightHanded = handednessSelect.value === "right";
-
-  const midShoulder = { x: (lm[11].x + lm[12].x) / 2, y: (lm[11].y + lm[12].y) / 2 };
-  const midHip = { x: (lm[23].x + lm[24].x) / 2, y: (lm[23].y + lm[24].y) / 2 };
-
-  const dx = Math.abs(midShoulder.x - midHip.x);
-  const dy = Math.abs(midHip.y - midShoulder.y);
-  const spineAngle = Math.round((Math.atan2(dx, dy) * 180) / Math.PI);
-
-  const shoulder = isRightHanded ? lm[11] : lm[12];
-  const elbow = isRightHanded ? lm[13] : lm[14];
-  const wrist = isRightHanded ? lm[15] : lm[16];
-  const leadArmAngle = Math.round(calculateAngle(shoulder, elbow, wrist));
-
-  return { spineAngle, leadArmAngle };
-}
-
-function calculateAngle(a, b, c) {
-  const radians = Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(a.y - b.y, a.x - b.x);
-  let angle = Math.abs((radians * 180.0) / Math.PI);
-  if (angle > 180.0) angle = 360 - angle;
-  return angle;
-}
-
-async function drawKeyframe(frameData, canvasId) {
-  await seekVideo(playbackVideo, frameData.time);
-
-  const canvas = document.getElementById(canvasId);
-  const ctx = canvas.getContext("2d");
-  canvas.width = playbackVideo.videoWidth || 720;
-  canvas.height = playbackVideo.videoHeight || 1280;
-
-  ctx.drawImage(playbackVideo, 0, 0, canvas.width, canvas.height);
-
-  const lm = frameData.landmarks;
-  const connections = [
-    [11, 12], [11, 23], [12, 24], [23, 24],
-    [11, 13], [13, 15],
-    [12, 14], [14, 16],
-    [23, 25], [25, 27],
-    [24, 26], [26, 28]
-  ];
-
-  ctx.strokeStyle = "#10b981";
-  ctx.lineWidth = Math.max(4, canvas.width * 0.008);
-
-  connections.forEach(([i, j]) => {
-    ctx.beginPath();
-    ctx.moveTo(lm[i].x * canvas.width, lm[i].y * canvas.height);
-    ctx.lineTo(lm[j].x * canvas.width, lm[j].y * canvas.height);
-    ctx.stroke();
-  });
-
-  return canvas.toDataURL("image/jpeg", 0.75).split(",")[1];
-}
-
-// 7. Appel à l'API Google Gemini avec bascule automatique en cas de surcharge (503)
+// 7. Appel à l'API Google Gemini avec les 4 images et mise en page HTML propre
 async function askGeminiCoach(metrics, base64Images) {
   const apiKey = localStorage.getItem("gemini_api_key");
   if (!apiKey) {
@@ -432,12 +410,13 @@ async function askGeminiCoach(metrics, base64Images) {
   const club = clubSelect.value;
 
   const prompt = `Tu es un coach de golf professionnel.
-Analyse ces 3 images clés d'un swing de golf (1: Adresse, 2: Sommet du backswing, 3: Impact) avec le squelette superposé.
+Analyse ces 4 images clés d'un swing de golf (1: Adresse, 2: Sommet du backswing, 3: Impact, 4: Finish) avec le squelette superposé.
 Profil du joueur : ${hand}, club utilisé : ${club}.
 Données mesurées :
 - Inclinaison du buste à l'adresse : ${metrics.address.spineAngle}°
 - Inclinaison du buste à l'impact : ${metrics.impact.spineAngle}° (Différence : ${metrics.impact.spineAngle - metrics.address.spineAngle}°)
 - Angle du bras avant au sommet du backswing : ${metrics.top.leadArmAngle}°
+- Inclinaison du buste au finish : ${metrics.finish.spineAngle}°
 
 RÈGLES STRICTES DE FORMATAGE :
 - Ne fais AUCUNE phrase d'introduction ni de conclusion (pas de "Bonjour", pas de "En tant que coach", pas de "Voici tes priorités"). Commence directement par le point 1.
@@ -459,6 +438,77 @@ RÈGLES STRICTES DE FORMATAGE :
   <p><strong>Impact sur la balle :</strong> [Ex: Slice, top, gratte et pourquoi]</p>
   <p><strong>Comment le corriger :</strong> [1 exercice concret et simple au practice]</p>
 </div>`;
+
+  const modelsToTry = [
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro"
+  ];
+
+  const requestBody = JSON.stringify({
+    contents: [
+      {
+        parts: [
+          { text: prompt },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[0] } },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[1] } },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[2] } },
+          { inline_data: { mime_type: "image/jpeg", data: base64Images[3] } }
+        ]
+      }
+    ]
+  });
+
+  try {
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const model = modelsToTry[i];
+      aiFeedback.textContent = `Le coach analyse tes 4 images (modèle : ${model})...`;
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: currentAbortController.signal,
+          body: requestBody
+        }
+      );
+
+      const data = await response.json();
+
+      if (!data.error && data.candidates && data.candidates.length > 0) {
+        const cleanHtml = data.candidates[0].content.parts[0].text.replace(/```html|```/g, "").trim();
+        aiFeedback.innerHTML = cleanHtml;
+        statusBar.textContent = "Diagnostic prêt !";
+        return;
+      }
+
+      const errMsg = data.error ? data.error.message : "Erreur inconnue";
+      const isOverloaded =
+        response.status === 503 ||
+        response.status === 429 ||
+        errMsg.toLowerCase().includes("high demand") ||
+        errMsg.toLowerCase().includes("overloaded");
+
+      if (isOverloaded && i < modelsToTry.length - 1) {
+        aiFeedback.textContent = `${model} est saturé, bascule automatique sur ${modelsToTry[i + 1]}...`;
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+
+      aiFeedback.textContent = "Erreur API Gemini : " + errMsg;
+      return;
+    }
+  } catch (err) {
+    if (err.name === "AbortError") {
+      aiFeedback.textContent = "Analyse annulée par l'utilisateur.";
+    } else {
+      aiFeedback.textContent = "Erreur réseau : " + err.message;
+    }
+  } finally {
+    currentAbortController = null;
+  }
+}
 
   // Liste des modèles par ordre de priorité (bascule auto si l'un est saturé)
   const modelsToTry = [
