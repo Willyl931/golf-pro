@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Golf AI Coach</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="stylesheet" href="style.css" />
+  <!-- Console de debug mobile (à retirer une fois l'app finalisée) -->
+  <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
+  <script>eruda.init();</script>
+</head>
+<body>
+
+  <!-- En-tête -->
+  <header>
+    <h1>⛳ Golf Pro</h1>
+    <button id="btn-settings" class="icon-btn" title="Clé API">⚙️</button>
+  </header>
+
+  <!-- Modale Paramètres (Clé API Gemini + Latéralité) -->
+  <div id="settings-modal" class="modal hidden">
+    <div class="modal-content">
+      <h2>Paramètres du Coach</h2>
+      <label for="api-key-input">Clé API Google Gemini :</label>
+      <input type="password" id="api-key-input" placeholder="AIzaSy..." />
+      
+      <label for="handedness-select">Latéralité :</label>
+      <select id="handedness-select">
+        <option value="right">Droitier</option>
+        <option value="left">Gaucher</option>
+      </select>
+
+      <label for="club-select">Club utilisé :</label>
+      <select id="club-select">
+        <option value="Fer 7">Fer 7</option>
+        <option value="Driver">Driver</option>
+        <option value="Wedge">Wedge</option>
+        <option value="Hybride / Bois">Hybride / Bois</option>
+      </select>
+
+      <div class="modal-actions">
+        <button id="btn-save-settings" class="primary-btn">Sauvegarder</button>
+        <button id="btn-close-settings" class="secondary-btn">Fermer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Zone Caméra / Vidéo -->
+  <main>
+    <div class="camera-container">
+      <video id="camera-stream" autoplay playsinline muted></video>
+      <video id="playback-video" class="hidden" playsinline muted></video>
+      
+      <!-- Gabarit de cadrage visuel -->
+      <div id="framing-guide" class="overlay-guide">
+        <div class="guide-box">Place ton corps ici</div>
+        <div class="ball-marker">⚪ Balle</div>
+      </div>
+
+      <!-- Compte à rebours géant -->
+      <div id="countdown-overlay" class="countdown hidden">5</div>
+      <!-- Indicateur d'enregistrement -->
+      <div id="rec-badge" class="rec-badge hidden">● REC</div>
+    </div>
+
+    <!-- Barre d'état / chargement -->
+    <div id="status-bar" class="status-bar">Initialisation de la caméra...</div>
+
+    <!-- Contrôles principaux -->
+    <div class="controls">
+      <button id="btn-switch-cam" class="secondary-btn">🔄 Caméra Avant/Arrière</button>
+      <button id="btn-record" class="primary-btn">🎬 Filmer (Retardateur 5s)</button>
+      <label for="file-upload" class="secondary-btn file-label">
+        📁 Importer vidéo
+        <input type="file" id="file-upload" accept="video/*" hidden />
+      </label>
+    </div>
+
+    <!-- Zone des résultats d'analyse -->
+    <section id="results-section" class="results hidden">
+      <h2>Analyse Biomécanique</h2>
+      
+      <!-- Les 3 images clés annotées -->
+      <div class="keyframes-grid">
+        <div class="keyframe-card">
+          <h3>1. Adresse</h3>
+          <canvas id="canvas-address"></canvas>
+          <p id="metrics-address">-</p>
+        </div>
+        <div class="keyframe-card">
+          <h3>2. Sommet (Top)</h3>
+          <canvas id="canvas-top"></canvas>
+          <p id="metrics-top">-</p>
+        </div>
+        <div class="keyframe-card">
+          <h3>3. Impact</h3>
+          <canvas id="canvas-impact"></canvas>
+          <p id="metrics-impact">-</p>
+        </div>
+      </div>
+
+      <!-- Diagnostic du Coach IA -->
+      <div class="coach-box">
+        <h2>🧠 Diagnostic du Coach</h2>
+        <div id="ai-feedback" class="ai-content">En attente d'analyse...</div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
