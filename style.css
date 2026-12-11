@@ -78,7 +78,7 @@ video {
 
 .guide-box {
   width: 78%;
-  height: 78%;
+  height: 80%;
   border: 4px dashed #10b981;
   border-radius: 16px;
   display: flex;
@@ -91,12 +91,15 @@ video {
   background-color: rgba(16, 185, 129, 0.05);
 }
 
-.ball-marker {
-  background: rgba(0, 0, 0, 0.6);
-  padding: 4px 12px;
-  border-radius: 20px;
-  font-size: 0.85rem;
-  border: 1px solid var(--primary);
+/* Simple rond pour repérer la balle sous le cadre */
+.ball-circle {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background-color: #ffffff;
+  border: 3px solid var(--primary);
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.7), 0 2px 6px rgba(0, 0, 0, 0.6);
+  margin-bottom: 4px;
 }
 
 .countdown {
@@ -174,6 +177,16 @@ button:disabled {
   background-color: var(--primary-dark);
 }
 
+.reanalyze-btn {
+  background-color: #0ea5e9;
+  color: #082f49;
+  width: 100%;
+}
+
+.reanalyze-btn:active:not(:disabled) {
+  opacity: 0.85;
+}
+
 .secondary-btn {
   background-color: var(--surface);
   color: var(--text);
@@ -207,7 +220,7 @@ button:disabled {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 10px;
-  margin-bottom: 20px;
+  margin-bottom: 8px;
 }
 
 .keyframe-card {
@@ -227,12 +240,20 @@ button:disabled {
   width: 100%;
   border-radius: 6px;
   background: #000;
+  cursor: pointer;
 }
 
 .keyframe-card p {
   font-size: 0.75rem;
   color: var(--text-muted);
   margin-top: 6px;
+}
+
+.ball-hint {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  text-align: center;
+  margin-bottom: 18px;
 }
 
 .coach-box {
