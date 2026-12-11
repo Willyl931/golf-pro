@@ -73,7 +73,10 @@
       <!-- Gabarit de cadrage visuel -->
       <div id="framing-guide" class="overlay-guide">
         <div class="guide-box">Place ton corps ici</div>
-        <div class="ball-marker">⚪ Balle</div>
+        <div class="ball-guide">
+          <div class="ball-circle" aria-hidden="true"></div>
+          <span>Balle</span>
+        </div>
       </div>
 
       <!-- Compte à rebours géant (7 secondes) -->
@@ -88,6 +91,7 @@
     <!-- Contrôles principaux -->
     <div class="controls">
       <button id="btn-stop-analysis" class="danger-btn hidden">🛑 Stopper l'analyse</button>
+      <button id="btn-reanalyze" class="reanalyze-btn hidden">🔁 Relancer l'analyse</button>
       <button id="btn-switch-cam" class="secondary-btn">🔄 Caméra Avant/Arrière</button>
       <button id="btn-record" class="primary-btn">🎬 Filmer (Retardateur 7s)</button>
       <label for="file-upload" class="secondary-btn file-label">
@@ -123,6 +127,7 @@
           <p id="metrics-finish">-</p>
         </div>
       </div>
+      <p class="ball-hint">⚪ Touche l'image 1 (Adresse) pour ajuster la position du rond de la balle.</p>
 
       <!-- Diagnostic du Coach IA -->
       <div class="coach-box">
