@@ -83,6 +83,10 @@ video,
   object-fit: cover;
 }
 
+#camera-stream {
+  z-index: 1;
+}
+
 .live-canvas {
   pointer-events: none;
   z-index: 2;

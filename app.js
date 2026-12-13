@@ -168,6 +168,16 @@ async function startCamera() {
       audio: false
     });
     cameraVideo.srcObject = currentStream;
+
+    await new Promise((resolve) => {
+      if (cameraVideo.readyState >= 1 && cameraVideo.videoWidth > 0) {
+        resolve();
+      } else {
+        cameraVideo.onloadedmetadata = () => resolve();
+        setTimeout(resolve, 1500);
+      }
+    });
+
     await cameraVideo.play().catch(() => {});
     statusBar.textContent = `Caméra ${facingMode === "user" ? "Avant (Selfie)" : "Arrière"} active — Squelette en direct.`;
     startLiveSkeletonLoop();
@@ -180,37 +190,54 @@ async function startCamera() {
 function startLiveSkeletonLoop() {
   stopLiveSkeletonLoop();
   lastLiveVideoTime = -1;
+  let lastLiveTimestamp = 0;
 
   const renderLive = () => {
-    if (!currentStream || cameraVideo.classList.contains("hidden")) return;
+    if (!currentStream || cameraVideo.classList.contains("hidden")) {
+      liveLoopId = requestAnimationFrame(renderLive);
+      return;
+    }
 
     if (
       poseLandmarker &&
       cameraVideo.readyState >= 2 &&
       cameraVideo.videoWidth > 0 &&
+      cameraVideo.videoHeight > 0 &&
       cameraVideo.currentTime !== lastLiveVideoTime
     ) {
       lastLiveVideoTime = cameraVideo.currentTime;
-      const now = performance.now();
-      const result = poseLandmarker.detectForVideo(cameraVideo, now);
 
-      liveCanvas.width = cameraVideo.videoWidth;
-      liveCanvas.height = cameraVideo.videoHeight;
+      // Synchroniser la taille interne du canvas sur la résolution réelle de la vidéo
+      if (liveCanvas.width !== cameraVideo.videoWidth || liveCanvas.height !== cameraVideo.videoHeight) {
+        liveCanvas.width = cameraVideo.videoWidth;
+        liveCanvas.height = cameraVideo.videoHeight;
+      }
+
       const ctx = liveCanvas.getContext("2d");
       ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
 
-      if (result.landmarks && result.landmarks.length > 0) {
-        const lm = result.landmarks[0];
-        const isFramed = checkFullBodyFramed(lm);
-        drawLiveSkeleton(ctx, lm, liveCanvas.width, liveCanvas.height, isFramed);
+      try {
+        const now = performance.now();
+        const timestampMs = now > lastLiveTimestamp ? now : lastLiveTimestamp + 1;
+        lastLiveTimestamp = timestampMs;
 
-        if (autoAddressEnabled && !isCountingDown && (!mediaRecorder || mediaRecorder.state !== "recording")) {
-          evaluateAutoAddress(lm, isFramed);
+        const result = poseLandmarker.detectForVideo(cameraVideo, timestampMs);
+
+        if (result.landmarks && result.landmarks.length > 0) {
+          const lm = result.landmarks[0];
+          const isFramed = checkFullBodyFramed(lm);
+          drawLiveSkeleton(ctx, lm, liveCanvas.width, liveCanvas.height, isFramed);
+
+          if (autoAddressEnabled && !isCountingDown && (!mediaRecorder || mediaRecorder.state !== "recording")) {
+            evaluateAutoAddress(lm, isFramed);
+          }
+        } else {
+          addressHoldStart = null;
+          prevLiveWrists = null;
+          addressLockBadge.classList.add("hidden");
         }
-      } else {
-        addressHoldStart = null;
-        prevLiveWrists = null;
-        addressLockBadge.classList.add("hidden");
+      } catch (e) {
+        // Ignorer une frame isolée en erreur pour ne jamais casser la boucle temps réel
       }
     }
 
@@ -226,41 +253,8 @@ function stopLiveSkeletonLoop() {
     liveLoopId = null;
   }
   const ctx = liveCanvas.getContext("2d");
-  if (ctx) ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
-}
-
-function checkFullBodyFramed(lm) {
-  const keyIndices = [11, 12, 15, 16, 23, 24, 25, 26];
-  return keyIndices.every(i => {
-    const pt = lm[i];
-    return pt && (pt.visibility ?? 1) > 0.45 && pt.x > 0.04 && pt.x < 0.96 && pt.y > 0.04 && pt.y < 0.97;
-  });
-}
-
-function drawLiveSkeleton(ctx, lm, width, height, isFramed) {
-  const lineWidth = Math.max(2, Math.round(width / 180));
-  const pointRadius = Math.max(3, Math.round(width / 110));
-
-  ctx.strokeStyle = isFramed ? "#10b981" : "#facc15";
-  ctx.lineWidth = lineWidth;
-
-  for (const [i, j] of POSE_CONNECTIONS) {
-    if (lm[i] && lm[j] && (lm[i].visibility ?? 1) > 0.35 && (lm[j].visibility ?? 1) > 0.35) {
-      ctx.beginPath();
-      ctx.moveTo(lm[i].x * width, lm[i].y * height);
-      ctx.lineTo(lm[j].x * width, lm[j].y * height);
-      ctx.stroke();
-    }
-  }
-
-  const keyJoints = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
-  ctx.fillStyle = isFramed ? "#facc15" : "#ef4444";
-  for (const idx of keyJoints) {
-    if (lm[idx] && (lm[idx].visibility ?? 1) > 0.35) {
-      ctx.beginPath();
-      ctx.arc(lm[idx].x * width, lm[idx].y * height, pointRadius, 0, 2 * Math.PI);
-      ctx.fill();
-    }
+  if (ctx && liveCanvas.width > 0 && liveCanvas.height > 0) {
+    ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
   }
 }
 
