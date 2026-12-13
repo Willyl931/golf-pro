@@ -2,20 +2,24 @@ import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@m
 
 // Éléments DOM
 const cameraVideo = document.getElementById("camera-stream");
+const liveCanvas = document.getElementById("live-skeleton-canvas");
 const playbackVideo = document.getElementById("playback-video");
 const statusBar = document.getElementById("status-bar");
 const btnSwitchCam = document.getElementById("btn-switch-cam");
 const btnRecord = document.getElementById("btn-record");
+const btnStopRecord = document.getElementById("btn-stop-record");
+const btnAutoAddress = document.getElementById("btn-auto-address");
 const btnReanalyze = document.getElementById("btn-reanalyze");
 const btnStopAnalysis = document.getElementById("btn-stop-analysis");
 const fileUpload = document.getElementById("file-upload");
 const countdownOverlay = document.getElementById("countdown-overlay");
 const recBadge = document.getElementById("rec-badge");
+const addressLockBadge = document.getElementById("address-lock-badge");
 const resultsSection = document.getElementById("results-section");
 const aiFeedback = document.getElementById("ai-feedback");
 
-// Modale de validation post-capture
-const reviewModal = document.getElementById("review-modal");
+// Barre de prévisualisation post-capture
+const previewActions = document.getElementById("preview-actions");
 const btnConfirmSend = document.getElementById("btn-confirm-send");
 const btnRetryCapture = document.getElementById("btn-retry-capture");
 
@@ -25,20 +29,39 @@ const apiKeyInput = document.getElementById("api-key-input");
 const handednessSelect = document.getElementById("handedness-select");
 const clubSelect = document.getElementById("club-select");
 
+// Historique
+const historyModal = document.getElementById("history-modal");
+const historyList = document.getElementById("history-list");
+const btnHistory = document.getElementById("btn-history");
+const btnCloseHistory = document.getElementById("btn-close-history");
+const btnClearHistory = document.getElementById("btn-clear-history");
+
 let currentStream = null;
 let facingMode = "user";
 let poseLandmarker = null;
 let mediaRecorder = null;
 let recordedChunks = [];
+let recordTimeoutId = null;
+
+// Boucle squelette temps réel & détection automatique d'adresse
+let liveLoopId = null;
+let lastLiveVideoTime = -1;
+let autoAddressEnabled = false;
+let addressHoldStart = null;
+let prevLiveWrists = null;
+let isCountingDown = false;
+const ADDRESS_HOLD_MS = 1500; // 1.5s immobile à l'adresse déclenche la capture
 
 // Conservation de la vidéo active pour pouvoir relancer l'analyse
 let currentVideoUrl = null;
 let ballPosNormalized = null; // { x, y } normalisé [0..1]
-let lastKeyframes = null; // Cache des 4 frames clés pour redessiner le rond de la balle instantanément
+let lastKeyframes = null; // Cache des 4 frames clés
 
 // Contrôle d'annulation de l'analyse
 let isAnalysisCancelled = false;
 let currentAbortController = null;
+
+const HISTORY_STORAGE_KEY = "golfpro_swing_history_v1";
 
 // Connexions anatomiques MediaPipe Pose
 const POSE_CONNECTIONS = [
@@ -59,6 +82,38 @@ async function init() {
 
   await initMediaPipe();
   await startCamera();
+}
+
+// Signal sonore (bip Web Audio API sans fichier externe)
+function playStartBeep(isCountdownTick = false) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    osc.type = "sine";
+    if (isCountdownTick) {
+      osc.frequency.setValueAtTime(520, ctx.currentTime);
+      gain.gain.setValueAtTime(0.18, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.13);
+    } else {
+      // Double bip aigu clair pour signaler le début de la capture
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1174, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.32, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.34);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.35);
+    }
+  } catch (e) {}
 }
 
 // 1. Charger MediaPipe Pose Landmarker (modèle FULL haute précision)
@@ -85,8 +140,9 @@ async function initMediaPipe() {
   }
 }
 
-// 2. Démarrer la caméra (Avant ou Arrière)
+// 2. Démarrer la caméra (Portrait ou Paysage automatique)
 async function startCamera() {
+  stopLiveSkeletonLoop();
   if (currentStream) {
     currentStream.getTracks().forEach(track => track.stop());
   }
@@ -95,34 +151,182 @@ async function startCamera() {
 
   if (facingMode === "user") {
     cameraVideo.classList.add("mirror");
+    liveCanvas.classList.add("mirror");
   } else {
     cameraVideo.classList.remove("mirror");
+    liveCanvas.classList.remove("mirror");
   }
 
   try {
     currentStream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: facingMode,
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
         frameRate: { ideal: 60, min: 30 }
       },
       audio: false
     });
     cameraVideo.srcObject = currentStream;
-    statusBar.textContent = `Caméra ${facingMode === "user" ? "Avant (Selfie)" : "Arrière"} active.`;
+    await cameraVideo.play().catch(() => {});
+    statusBar.textContent = `Caméra ${facingMode === "user" ? "Avant (Selfie)" : "Arrière"} active — Squelette en direct.`;
+    startLiveSkeletonLoop();
   } catch (err) {
     statusBar.textContent = "Erreur accès caméra : " + err.message;
+  }
+}
+
+// Calque squelette biomécanique en temps réel sur la caméra
+function startLiveSkeletonLoop() {
+  stopLiveSkeletonLoop();
+  lastLiveVideoTime = -1;
+
+  const renderLive = () => {
+    if (!currentStream || cameraVideo.classList.contains("hidden")) return;
+
+    if (
+      poseLandmarker &&
+      cameraVideo.readyState >= 2 &&
+      cameraVideo.videoWidth > 0 &&
+      cameraVideo.currentTime !== lastLiveVideoTime
+    ) {
+      lastLiveVideoTime = cameraVideo.currentTime;
+      const now = performance.now();
+      const result = poseLandmarker.detectForVideo(cameraVideo, now);
+
+      liveCanvas.width = cameraVideo.videoWidth;
+      liveCanvas.height = cameraVideo.videoHeight;
+      const ctx = liveCanvas.getContext("2d");
+      ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+
+      if (result.landmarks && result.landmarks.length > 0) {
+        const lm = result.landmarks[0];
+        const isFramed = checkFullBodyFramed(lm);
+        drawLiveSkeleton(ctx, lm, liveCanvas.width, liveCanvas.height, isFramed);
+
+        if (autoAddressEnabled && !isCountingDown && (!mediaRecorder || mediaRecorder.state !== "recording")) {
+          evaluateAutoAddress(lm, isFramed);
+        }
+      } else {
+        addressHoldStart = null;
+        prevLiveWrists = null;
+        addressLockBadge.classList.add("hidden");
+      }
+    }
+
+    liveLoopId = requestAnimationFrame(renderLive);
+  };
+
+  liveLoopId = requestAnimationFrame(renderLive);
+}
+
+function stopLiveSkeletonLoop() {
+  if (liveLoopId) {
+    cancelAnimationFrame(liveLoopId);
+    liveLoopId = null;
+  }
+  const ctx = liveCanvas.getContext("2d");
+  if (ctx) ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+}
+
+function checkFullBodyFramed(lm) {
+  const keyIndices = [11, 12, 15, 16, 23, 24, 25, 26];
+  return keyIndices.every(i => {
+    const pt = lm[i];
+    return pt && (pt.visibility ?? 1) > 0.45 && pt.x > 0.04 && pt.x < 0.96 && pt.y > 0.04 && pt.y < 0.97;
+  });
+}
+
+function drawLiveSkeleton(ctx, lm, width, height, isFramed) {
+  const lineWidth = Math.max(2, Math.round(width / 180));
+  const pointRadius = Math.max(3, Math.round(width / 110));
+
+  ctx.strokeStyle = isFramed ? "#10b981" : "#facc15";
+  ctx.lineWidth = lineWidth;
+
+  for (const [i, j] of POSE_CONNECTIONS) {
+    if (lm[i] && lm[j] && (lm[i].visibility ?? 1) > 0.35 && (lm[j].visibility ?? 1) > 0.35) {
+      ctx.beginPath();
+      ctx.moveTo(lm[i].x * width, lm[i].y * height);
+      ctx.lineTo(lm[j].x * width, lm[j].y * height);
+      ctx.stroke();
+    }
+  }
+
+  const keyJoints = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+  ctx.fillStyle = isFramed ? "#facc15" : "#ef4444";
+  for (const idx of keyJoints) {
+    if (lm[idx] && (lm[idx].visibility ?? 1) > 0.35) {
+      ctx.beginPath();
+      ctx.arc(lm[idx].x * width, lm[idx].y * height, pointRadius, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  }
+}
+
+// Détection automatique de la position d'adresse (immobilité + mains basses)
+function evaluateAutoAddress(lm, isFramed) {
+  if (!isFramed) {
+    addressHoldStart = null;
+    prevLiveWrists = null;
+    addressLockBadge.classList.add("hidden");
+    return;
+  }
+
+  const wristX = (lm[15].x + lm[16].x) / 2;
+  const wristY = (lm[15].y + lm[16].y) / 2;
+  const midHipY = (lm[23].y + lm[24].y) / 2;
+  const midShoulderY = (lm[11].y + lm[12].y) / 2;
+  const torsoLen = Math.max(0.08, Math.abs(midHipY - midShoulderY));
+
+  // Les mains doivent être basses (proches ou sous le niveau du bassin)
+  const handsLow = wristY >= midHipY - torsoLen * 0.25;
+  // Les deux poignets doivent être proches l'un de l'autre (mains sur le grip)
+  const handsTogether = Math.hypot(lm[15].x - lm[16].x, lm[15].y - lm[16].y) < torsoLen * 0.65;
+
+  let isStill = false;
+  if (prevLiveWrists) {
+    const move = Math.hypot(wristX - prevLiveWrists.x, wristY - prevLiveWrists.y) / torsoLen;
+    isStill = move < 0.035;
+  }
+  prevLiveWrists = { x: wristX, y: wristY };
+
+  if (handsLow && handsTogether && isStill) {
+    if (!addressHoldStart) {
+      addressHoldStart = performance.now();
+    }
+    const elapsed = performance.now() - addressHoldStart;
+    const pct = Math.min(100, Math.round((elapsed / ADDRESS_HOLD_MS) * 100));
+    addressLockBadge.textContent = `🎯 Adresse détectée (${pct}%) — Ne bouge plus...`;
+    addressLockBadge.classList.remove("hidden");
+
+    if (elapsed >= ADDRESS_HOLD_MS) {
+      addressHoldStart = null;
+      addressLockBadge.classList.add("hidden");
+      btnRecord.disabled = true;
+      btnSwitchCam.disabled = true;
+      btnReanalyze.classList.add("hidden");
+      startRecording();
+    }
+  } else {
+    addressHoldStart = null;
+    addressLockBadge.classList.add("hidden");
   }
 }
 
 function resetToCameraView() {
   playbackVideo.pause();
   playbackVideo.classList.add("hidden");
+  previewActions.classList.add("hidden");
   cameraVideo.classList.remove("hidden");
+  liveCanvas.classList.remove("hidden");
   document.getElementById("framing-guide").classList.remove("hidden");
   btnStopAnalysis.classList.add("hidden");
+  btnStopRecord.classList.add("hidden");
   btnRecord.disabled = false;
   btnSwitchCam.disabled = false;
   updateReanalyzeVisibility();
+  startLiveSkeletonLoop();
 }
 
 function updateReanalyzeVisibility() {
@@ -150,9 +354,28 @@ btnSwitchCam.addEventListener("click", () => {
   startCamera();
 });
 
-// 3. Enregistrement avec retardateur de 7 secondes
+// Basculer le mode Auto-Adresse
+btnAutoAddress.addEventListener("click", () => {
+  autoAddressEnabled = !autoAddressEnabled;
+  addressHoldStart = null;
+  prevLiveWrists = null;
+  addressLockBadge.classList.add("hidden");
+
+  if (autoAddressEnabled) {
+    btnAutoAddress.classList.add("active");
+    btnAutoAddress.textContent = "🤖 Auto-Adresse : ON (Mets-toi à l'adresse)";
+    statusBar.textContent = "Mode Auto-Adresse actif : place-toi devant la balle et reste immobile 1,5s.";
+  } else {
+    btnAutoAddress.classList.remove("active");
+    btnAutoAddress.textContent = "🤖 Auto-Adresse : OFF";
+    statusBar.textContent = "Mode Auto-Adresse désactivé.";
+  }
+});
+
+// 3. Enregistrement manuel avec retardateur de 7 secondes
 btnRecord.addEventListener("click", () => {
-  if (!currentStream) return;
+  if (!currentStream || isCountingDown) return;
+  isCountingDown = true;
   btnRecord.disabled = true;
   btnSwitchCam.disabled = true;
   btnReanalyze.classList.add("hidden");
@@ -160,14 +383,17 @@ btnRecord.addEventListener("click", () => {
   let seconds = 7;
   countdownOverlay.textContent = seconds;
   countdownOverlay.classList.remove("hidden");
+  playStartBeep(true);
 
   const timer = setInterval(() => {
     seconds--;
     if (seconds > 0) {
       countdownOverlay.textContent = seconds;
+      if (seconds <= 3) playStartBeep(true);
     } else {
       clearInterval(timer);
       countdownOverlay.classList.add("hidden");
+      isCountingDown = false;
       startRecording();
     }
   }, 1000);
@@ -184,6 +410,7 @@ function getSupportedMimeType() {
 }
 
 function startRecording() {
+  if (!currentStream) return;
   recordedChunks = [];
   const mimeType = getSupportedMimeType();
   mediaRecorder = mimeType
@@ -195,39 +422,60 @@ function startRecording() {
   };
 
   mediaRecorder.onstop = () => {
+    if (recordTimeoutId) {
+      clearTimeout(recordTimeoutId);
+      recordTimeoutId = null;
+    }
     recBadge.classList.add("hidden");
+    btnStopRecord.classList.add("hidden");
     btnRecord.disabled = false;
     btnSwitchCam.disabled = false;
+
     const blobType = mediaRecorder.mimeType || mimeType || "video/webm";
     const blob = new Blob(recordedChunks, { type: blobType });
     const url = URL.createObjectURL(blob);
     setCurrentVideoUrl(url);
 
+    // Basculer vers la prévisualisation vidéo avec contrôles
+    stopLiveSkeletonLoop();
     cameraVideo.classList.add("hidden");
+    liveCanvas.classList.add("hidden");
     document.getElementById("framing-guide").classList.add("hidden");
     playbackVideo.classList.remove("hidden");
     playbackVideo.loop = true;
     playbackVideo.src = currentVideoUrl;
     playbackVideo.play().catch(() => {});
 
-    statusBar.textContent = "Capture terminée. En attente de confirmation...";
-    reviewModal.classList.remove("hidden");
+    previewActions.classList.remove("hidden");
+    statusBar.textContent = "Capture terminée. Prévisualise ton swing puis lance l'analyse.";
   };
+
+  // Signal sonore de début de capture
+  playStartBeep(false);
 
   mediaRecorder.start();
   recBadge.classList.remove("hidden");
-  statusBar.textContent = "Enregistrement en cours (6 sec)... Fais ton swing !";
+  btnStopRecord.classList.remove("hidden");
+  statusBar.textContent = "● Enregistrement en cours... Fais ton swing (ou clique sur Arrêter).";
 
-  setTimeout(() => {
+  // Durée max de sécurité : 8 secondes (arrêtable avant à tout moment)
+  recordTimeoutId = setTimeout(() => {
     if (mediaRecorder && mediaRecorder.state === "recording") {
       mediaRecorder.stop();
     }
-  }, 6000);
+  }, 8000);
 }
 
-// Actions de la fenêtre de confirmation post-capture
+// Bouton Arrêter la capture manuellement
+btnStopRecord.addEventListener("click", () => {
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+  }
+});
+
+// Actions de validation en prévisualisation
 btnConfirmSend.addEventListener("click", () => {
-  reviewModal.classList.add("hidden");
+  previewActions.classList.add("hidden");
   playbackVideo.pause();
   playbackVideo.loop = false;
   if (currentVideoUrl) {
@@ -236,7 +484,7 @@ btnConfirmSend.addEventListener("click", () => {
 });
 
 btnRetryCapture.addEventListener("click", () => {
-  reviewModal.classList.add("hidden");
+  previewActions.classList.add("hidden");
   setCurrentVideoUrl(null);
   resetToCameraView();
   statusBar.textContent = "Prêt pour un nouvel essai.";
@@ -249,6 +497,7 @@ btnReanalyze.addEventListener("click", () => {
     currentAbortController.abort();
     currentAbortController = null;
   }
+  previewActions.classList.add("hidden");
   playbackVideo.pause();
   playbackVideo.loop = false;
   processVideo(currentVideoUrl);
@@ -268,15 +517,25 @@ btnStopAnalysis.addEventListener("click", () => {
   statusBar.textContent = "🛑 Analyse interrompue.";
 });
 
-// 4. Import vidéo depuis la galerie
+// 4. Import vidéo depuis la galerie (avec prévisualisation avant analyse)
 fileUpload.addEventListener("change", (e) => {
   const file = e.target.files[0];
   if (!file) return;
   const videoUrl = URL.createObjectURL(file);
   setCurrentVideoUrl(videoUrl);
-  playbackVideo.loop = false;
   fileUpload.value = "";
-  processVideo(currentVideoUrl);
+
+  stopLiveSkeletonLoop();
+  cameraVideo.classList.add("hidden");
+  liveCanvas.classList.add("hidden");
+  document.getElementById("framing-guide").classList.add("hidden");
+  playbackVideo.classList.remove("hidden");
+  playbackVideo.loop = true;
+  playbackVideo.src = currentVideoUrl;
+  playbackVideo.play().catch(() => {});
+
+  previewActions.classList.remove("hidden");
+  statusBar.textContent = "Vidéo importée. Prévisualise puis clique sur Analyser ce swing.";
 });
 
 // Utilitaire fiable pour déplacer la tête de lecture vidéo et attendre le rendu de l'image
@@ -311,6 +570,7 @@ async function processVideo(videoUrl) {
   }
 
   isAnalysisCancelled = false;
+  stopLiveSkeletonLoop();
   btnStopAnalysis.classList.remove("hidden");
   btnReanalyze.classList.add("hidden");
   btnRecord.disabled = true;
@@ -319,6 +579,7 @@ async function processVideo(videoUrl) {
   try {
     statusBar.textContent = "Chargement de la vidéo...";
     cameraVideo.classList.add("hidden");
+    liveCanvas.classList.add("hidden");
     document.getElementById("framing-guide").classList.add("hidden");
     playbackVideo.classList.remove("hidden");
 
@@ -348,8 +609,8 @@ async function processVideo(videoUrl) {
       return;
     }
 
-    // Échantillonnage haute fréquence adapté à la durée (30 à 40 images/seconde)
-    const step = Math.max(0.025, Math.min(0.035, duration / 220));
+    // Échantillonnage haute fréquence adapté à la durée
+    const step = Math.max(0.022, Math.min(0.032, duration / 240));
     const rawFrames = [];
     let lastTimestamp = 0;
 
@@ -372,7 +633,6 @@ async function processVideo(videoUrl) {
 
       if (result.landmarks && result.landmarks.length > 0) {
         const lm = result.landmarks[0];
-        // Vérifier que les poignets et les épaules sont bien visibles
         const wristsVisible = (lm[15].visibility ?? 1) > 0.3 && (lm[16].visibility ?? 1) > 0.3;
         if (!wristsVisible) continue;
 
@@ -382,7 +642,10 @@ async function processVideo(videoUrl) {
         const midHipY = (lm[23].y + lm[24].y) / 2;
         const torsoLen = Math.max(0.08, Math.abs(midHipY - midShoulderY));
 
-        rawFrames.push({ time, landmarks: lm, wristY, wristX, torsoLen });
+        // Hauteur des poignets normalisée par rapport aux épaules
+        const relWristHeight = (midShoulderY - wristY) / torsoLen;
+
+        rawFrames.push({ time, landmarks: lm, wristY, wristX, torsoLen, relWristHeight });
       }
     }
 
@@ -409,14 +672,15 @@ async function processVideo(videoUrl) {
   }
 }
 
-// Lissage léger des trajectoires et calcul des vitesses
+// Lissage léger des trajectoires et calcul des vitesses et accélérations
 function computeKinematics(rawFrames) {
   const frames = rawFrames.map((f, idx) => {
     const prev = rawFrames[Math.max(0, idx - 1)];
     const next = rawFrames[Math.min(rawFrames.length - 1, idx + 1)];
     const smoothX = (prev.wristX + f.wristX + next.wristX) / 3;
     const smoothY = (prev.wristY + f.wristY + next.wristY) / 3;
-    return { ...f, smoothX, smoothY, speed: 0 };
+    const smoothRelH = (prev.relWristHeight + f.relWristHeight + next.relWristHeight) / 3;
+    return { ...f, smoothX, smoothY, smoothRelH, speed: 0 };
   });
 
   for (let i = 1; i < frames.length - 1; i++) {
@@ -425,7 +689,7 @@ function computeKinematics(rawFrames) {
       frames[i + 1].smoothX - frames[i - 1].smoothX,
       frames[i + 1].smoothY - frames[i - 1].smoothY
     );
-    frames[i].speed = (dist / dt) / frames[i].torsoLen; // Vitesse normalisée par taille du buste
+    frames[i].speed = (dist / dt) / frames[i].torsoLen;
   }
   if (frames.length > 1) {
     frames[0].speed = frames[1].speed;
@@ -437,7 +701,6 @@ function computeKinematics(rawFrames) {
 
 // Estimation automatique de la position de la balle au sol à partir de l'adresse
 function estimateBallPosition(lm) {
-  const midHipX = (lm[23].x + lm[24].x) / 2;
   const midHipY = (lm[23].y + lm[24].y) / 2;
   const midShoulderX = (lm[11].x + lm[12].x) / 2;
   const midShoulderY = (lm[11].y + lm[12].y) / 2;
@@ -456,14 +719,12 @@ function estimateBallPosition(lm) {
     )
   );
 
-  // Vue de face (Face-On) vs vue de profil (Down-The-Line)
   const isFaceOn = shoulderWidthX > torsoHeight * 0.36;
   let ballX;
 
   if (isFaceOn) {
     ballX = wristX;
   } else {
-    // De profil : la balle est devant les pointes de pieds, dans le prolongement des mains
     const handReachX = wristX - midShoulderX;
     ballX = wristX + handReachX * 0.55;
   }
@@ -480,31 +741,39 @@ async function analyzeSwingPhases(rawFrames) {
 
   const frames = computeKinematics(rawFrames);
   const n = frames.length;
+  const isRightHanded = handednessSelect.value === "right";
 
   // Étape A : Repérer le pic de vitesse de descente (Downswing)
-  const margin = Math.max(2, Math.floor(n * 0.05));
+  // On exclut le premier et le dernier 10% pour éviter les mouvements de mise en place
+  const startMargin = Math.max(2, Math.floor(n * 0.08));
+  const endMargin = Math.max(2, Math.floor(n * 0.10));
   let peakDownswingIdx = Math.floor(n / 2);
   let maxSpeed = -1;
 
-  for (let i = margin; i < n - margin; i++) {
-    if (frames[i].speed > maxSpeed) {
-      maxSpeed = frames[i].speed;
+  for (let i = startMargin; i < n - endMargin; i++) {
+    // Lors du downswing d'un droitier, les mains descendent (dy > 0) et vont vers la gauche (dx < 0)
+    const dirScore = frames[i].speed;
+    if (dirScore > maxSpeed) {
+      maxSpeed = dirScore;
       peakDownswingIdx = i;
     }
   }
   const peakTime = frames[peakDownswingIdx].time;
 
   // Étape B : Sommet du Backswing (Top) dans les 1.8s avant le pic de descente
-  // Point où les poignets sont les plus hauts (smoothY minimal) avant l'accélération
+  // Point où les poignets atteignent leur hauteur relative maximale + décélération de transition
   let topIndex = Math.max(1, peakDownswingIdx - 4);
-  let minWristY = Infinity;
+  let bestTopScore = -Infinity;
 
   for (let i = 0; i < peakDownswingIdx; i++) {
-    if (peakTime - frames[i].time > 1.8) continue;
-    if (peakTime - frames[i].time < 0.06) break;
+    const dtToPeak = peakTime - frames[i].time;
+    if (dtToPeak > 1.8) continue;
+    if (dtToPeak < 0.05) break;
 
-    if (frames[i].smoothY < minWristY) {
-      minWristY = frames[i].smoothY;
+    const pauseBonus = 1 / (0.2 + frames[i].speed);
+    const score = frames[i].smoothRelH * 4.0 + pauseBonus * 0.35;
+    if (score > bestTopScore) {
+      bestTopScore = score;
       topIndex = i;
     }
   }
@@ -515,11 +784,10 @@ async function analyzeSwingPhases(rawFrames) {
   let bestAddressScore = -Infinity;
 
   for (let i = 0; i < topIndex; i++) {
-    if (topFrame.time - frames[i].time < 0.2) break;
-    // On favorise les mains basses (smoothY élevé) et une vitesse quasi nulle
-    const stability = 1 / (0.15 + frames[i].speed);
-    const heightScore = frames[i].smoothY * 3.0;
-    const score = heightScore + stability * 0.4;
+    if (topFrame.time - frames[i].time < 0.22) break;
+    const stability = 1 / (0.12 + frames[i].speed);
+    const lowHandsScore = frames[i].smoothY * 3.5;
+    const score = lowHandsScore + stability * 0.5;
     if (score > bestAddressScore) {
       bestAddressScore = score;
       addressIndex = i;
@@ -527,9 +795,9 @@ async function analyzeSwingPhases(rawFrames) {
   }
   const addressFrame = frames[addressIndex];
 
-  // Vérifier qu'un vrai backswing a eu lieu (amplitude verticale des mains)
+  // Vérifier qu'un vrai backswing a eu lieu
   const swingLift = (addressFrame.smoothY - topFrame.smoothY) / addressFrame.torsoLen;
-  if (swingLift < 0.15) {
+  if (swingLift < 0.16) {
     statusBar.textContent = "Aucun swing complet détecté. Assure-toi que tout le geste est filmé.";
     btnStopAnalysis.classList.add("hidden");
     btnRecord.disabled = false;
@@ -538,15 +806,15 @@ async function analyzeSwingPhases(rawFrames) {
     return;
   }
 
-  // Étape D : Impact dans les 0.10s à 0.70s après le Top
-  // Combinaison de la vitesse maximale et du retour des mains à la position d'adresse
+  // Étape D : Impact dans les 0.08s à 0.65s après le Top
+  // Retour des mains près de la position d'adresse avec vitesse élevée
   let impactIndex = Math.min(topIndex + 3, n - 1);
   let bestImpactScore = -Infinity;
 
   for (let i = topIndex + 1; i < n; i++) {
     const dtFromTop = frames[i].time - topFrame.time;
-    if (dtFromTop < 0.10) continue;
-    if (dtFromTop > 0.70) break;
+    if (dtFromTop < 0.08) continue;
+    if (dtFromTop > 0.65) break;
 
     const distToAddress = Math.hypot(
       frames[i].smoothX - addressFrame.smoothX,
@@ -554,7 +822,7 @@ async function analyzeSwingPhases(rawFrames) {
     ) / addressFrame.torsoLen;
 
     const normSpeed = frames[i].speed / Math.max(0.1, maxSpeed);
-    const score = normSpeed * 1.6 - distToAddress * 2.4;
+    const score = normSpeed * 1.5 - distToAddress * 2.8;
 
     if (score > bestImpactScore) {
       bestImpactScore = score;
@@ -563,19 +831,23 @@ async function analyzeSwingPhases(rawFrames) {
   }
   const impactFrame = frames[impactIndex];
 
-  // Étape E : Finish entre 0.30s et 1.50s après l'Impact
-  // Point haut des poignets après l'impact avec décélération
+  // Étape E : Finish entre 0.30s et 1.60s après l'Impact
+  // Mains hautes côté cible avec décélération finale
   let finishIndex = Math.min(impactIndex + 4, n - 1);
   let bestFinishScore = -Infinity;
 
   for (let i = impactIndex + 1; i < n; i++) {
     const dtFromImpact = frames[i].time - impactFrame.time;
-    if (dtFromImpact < 0.28) continue;
-    if (dtFromImpact > 1.55) break;
+    if (dtFromImpact < 0.30) continue;
+    if (dtFromImpact > 1.60) break;
 
-    const highHandsScore = (1 - frames[i].smoothY) * 2.5;
-    const settleScore = 1 / (0.25 + frames[i].speed);
-    const score = highHandsScore + settleScore * 0.35;
+    const highHandsScore = frames[i].smoothRelH * 2.8;
+    const settleScore = 1 / (0.20 + frames[i].speed);
+    // En vue de face, les mains finissent côté cible (gauche pour droitier, droite pour gaucher)
+    const targetSideShift = isRightHanded
+      ? (addressFrame.smoothX - frames[i].smoothX)
+      : (frames[i].smoothX - addressFrame.smoothX);
+    const score = highHandsScore + settleScore * 0.4 + targetSideShift * 1.5;
 
     if (score > bestFinishScore) {
       bestFinishScore = score;
@@ -584,16 +856,15 @@ async function analyzeSwingPhases(rawFrames) {
   }
   const finishFrame = frames[finishIndex];
 
-  // Estimer la position du rond de la balle (sauf si l'utilisateur l'a déjà ajustée)
   if (!ballPosNormalized) {
     ballPosNormalized = estimateBallPosition(addressFrame.landmarks);
   }
 
-  // Calculs des métriques biomécaniques
-  const addressMetrics = computeMetrics(addressFrame.landmarks);
-  const topMetrics = computeMetrics(topFrame.landmarks);
-  const impactMetrics = computeMetrics(impactFrame.landmarks);
-  const finishMetrics = computeMetrics(finishFrame.landmarks);
+  // Calculs des métriques biomécaniques améliorées (avec référence à l'adresse pour la rotation)
+  const addressMetrics = computeMetrics(addressFrame.landmarks, null);
+  const topMetrics = computeMetrics(topFrame.landmarks, addressFrame.landmarks);
+  const impactMetrics = computeMetrics(impactFrame.landmarks, addressFrame.landmarks);
+  const finishMetrics = computeMetrics(finishFrame.landmarks, addressFrame.landmarks);
 
   lastKeyframes = {
     address: addressFrame,
@@ -607,16 +878,27 @@ async function analyzeSwingPhases(rawFrames) {
 
   if (isAnalysisCancelled) return;
 
-  document.getElementById("metrics-address").textContent = `Buste: ${addressMetrics.spineAngle}°`;
-  document.getElementById("metrics-top").textContent = `Bras av.: ${topMetrics.leadArmAngle}°`;
-  document.getElementById("metrics-impact").textContent = `Buste: ${impactMetrics.spineAngle}°`;
-  document.getElementById("metrics-finish").textContent = `Buste: ${finishMetrics.spineAngle}°`;
+  document.getElementById("metrics-address").textContent =
+    `Buste: ${addressMetrics.spineAngle}° | Genou av.: ${addressMetrics.leadKneeAngle}°`;
+  document.getElementById("metrics-top").textContent =
+    `Bras av.: ${topMetrics.leadArmAngle}° | Rot. ép.: ${topMetrics.shoulderTurn}°`;
+  document.getElementById("metrics-impact").textContent =
+    `Buste: ${impactMetrics.spineAngle}° | Genou av.: ${impactMetrics.leadKneeAngle}°`;
+  document.getElementById("metrics-finish").textContent =
+    `Buste: ${finishMetrics.spineAngle}° | Genou av.: ${finishMetrics.leadKneeAngle}°`;
 
   resultsSection.classList.remove("hidden");
-  statusBar.textContent = "Analyse biomécanique terminée ! Consultation du Coach Butch Harmon...";
+  statusBar.textContent = "Analyse biomécanique terminée ! Consultation du Coach...";
+
+  const metricsBundle = {
+    address: addressMetrics,
+    top: topMetrics,
+    impact: impactMetrics,
+    finish: finishMetrics
+  };
 
   await askGeminiCoach(
-    { address: addressMetrics, top: topMetrics, impact: impactMetrics, finish: finishMetrics },
+    metricsBundle,
     [imgAddress, imgTop, imgImpact, imgFinish]
   );
 
@@ -667,24 +949,49 @@ function calculateJointAngle(a, b, c) {
   return Math.round(Math.acos(cosAngle) * (180 / Math.PI));
 }
 
-// Calcul des métriques biomécaniques à partir des points MediaPipe
-function computeMetrics(lm) {
+// Calcul des métriques biomécaniques de haute précision
+function computeMetrics(lm, addressLm) {
   const midHipX = (lm[23].x + lm[24].x) / 2;
   const midHipY = (lm[23].y + lm[24].y) / 2;
   const midShoulderX = (lm[11].x + lm[12].x) / 2;
   const midShoulderY = (lm[11].y + lm[12].y) / 2;
 
+  // Inclinaison du buste par rapport à la verticale
   const dx = midShoulderX - midHipX;
   const dy = midHipY - midShoulderY;
   const spineAngle = Math.round(Math.abs(Math.atan2(dx, dy) * (180 / Math.PI)));
 
   const isRightHanded = handednessSelect.value === "right";
+  // Bras avant (gauche pour droitier, droit pour gaucher)
   const shoulder = isRightHanded ? lm[11] : lm[12];
   const elbow = isRightHanded ? lm[13] : lm[14];
   const wrist = isRightHanded ? lm[15] : lm[16];
   const leadArmAngle = calculateJointAngle(shoulder, elbow, wrist);
 
-  return { spineAngle, leadArmAngle };
+  // Genou avant (gauche pour droitier, droit pour gaucher)
+  const leadHip = isRightHanded ? lm[23] : lm[24];
+  const leadKnee = isRightHanded ? lm[25] : lm[26];
+  const leadAnkle = isRightHanded ? lm[27] : lm[28];
+  const leadKneeAngle = calculateJointAngle(leadHip, leadKnee, leadAnkle);
+
+  // Estimation de la rotation des épaules par rapport à l'adresse (cos^-1 du raccourcissement projeté)
+  let shoulderTurn = 0;
+  if (addressLm) {
+    const addrShoulderWidth = Math.hypot(
+      addressLm[11].x - addressLm[12].x,
+      addressLm[11].y - addressLm[12].y
+    );
+    const currShoulderWidth = Math.hypot(
+      lm[11].x - lm[12].x,
+      lm[11].y - lm[12].y
+    );
+    if (addrShoulderWidth > 0.02) {
+      const ratio = Math.max(0, Math.min(1, currShoulderWidth / addrShoulderWidth));
+      shoulderTurn = Math.round(Math.acos(ratio) * (180 / Math.PI));
+    }
+  }
+
+  return { spineAngle, leadArmAngle, leadKneeAngle, shoulderTurn };
 }
 
 // Dessiner le rond de la balle sur un canvas
@@ -695,7 +1002,6 @@ function drawBallCircle(ctx, width, height) {
   const ballRadius = Math.max(5, Math.round(width / 55));
   const ringRadius = ballRadius * 2.1;
 
-  // Anneau extérieur vert émeraude
   ctx.save();
   ctx.beginPath();
   ctx.arc(bx, by, ringRadius, 0, 2 * Math.PI);
@@ -703,7 +1009,6 @@ function drawBallCircle(ctx, width, height) {
   ctx.lineWidth = Math.max(2, Math.round(width / 160));
   ctx.stroke();
 
-  // Rond blanc de la balle
   ctx.beginPath();
   ctx.arc(bx, by, ballRadius, 0, 2 * Math.PI);
   ctx.fillStyle = "#ffffff";
@@ -731,7 +1036,6 @@ async function drawKeyframe(frame, canvasId) {
   const lineWidth = Math.max(2, Math.round(width / 140));
   const pointRadius = Math.max(3, Math.round(width / 90));
 
-  // Tracer les segments du squelette
   ctx.strokeStyle = "#10b981";
   ctx.lineWidth = lineWidth;
   for (const [i, j] of POSE_CONNECTIONS) {
@@ -743,7 +1047,6 @@ async function drawKeyframe(frame, canvasId) {
     }
   }
 
-  // Tracer les articulations principales
   const keyJoints = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
   ctx.fillStyle = "#facc15";
   for (const idx of keyJoints) {
@@ -754,17 +1057,17 @@ async function drawKeyframe(frame, canvasId) {
     }
   }
 
-  // Dessiner le rond pour la balle
   drawBallCircle(ctx, width, height);
 
   return canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
 }
 
-// 7. Appel à l'API Google Gemini avec les 4 images
+// 7. Appel à l'API Google Gemini avec les 4 images + sauvegarde dans l'historique
 async function askGeminiCoach(metrics, base64Images) {
   const apiKey = localStorage.getItem("gemini_api_key");
   if (!apiKey) {
     aiFeedback.textContent = "⚠️ Ajoute ta clé API Gemini dans les paramètres (⚙️ en haut à droite) pour recevoir l'analyse du coach.";
+    saveSwingToHistory(metrics, base64Images, "<p>Clé API non configurée lors de cette capture.</p>");
     return;
   }
 
@@ -778,11 +1081,11 @@ async function askGeminiCoach(metrics, base64Images) {
   const prompt = `Tu es un coach de golf professionnel.
 Analyse ces 4 images clés d'un swing de golf (1: Adresse, 2: Sommet du backswing, 3: Impact, 4: Finish) avec le squelette et le repère de la balle superposés.
 Profil du joueur : ${hand}, club utilisé : ${club}.
-Données mesurées :
-- Inclinaison du buste à l'adresse : ${metrics.address.spineAngle}°
-- Inclinaison du buste à l'impact : ${metrics.impact.spineAngle}° (Différence : ${formattedDiff})
-- Angle du bras avant au sommet du backswing : ${metrics.top.leadArmAngle}°
-- Inclinaison du buste au finish : ${metrics.finish.spineAngle}°
+Données biomécaniques mesurées :
+- Inclinaison du buste à l'adresse : ${metrics.address.spineAngle}° (Genou avant : ${metrics.address.leadKneeAngle}°)
+- Sommet du backswing : Angle bras avant = ${metrics.top.leadArmAngle}°, Rotation épaules estimée = ${metrics.top.shoulderTurn}°
+- Inclinaison du buste à l'impact : ${metrics.impact.spineAngle}° (Différence vs adresse : ${formattedDiff}, Genou avant : ${metrics.impact.leadKneeAngle}°)
+- Finish : Inclinaison buste = ${metrics.finish.spineAngle}°, Genou avant = ${metrics.finish.leadKneeAngle}°
 
 RÈGLES STRICTES DE FORMATAGE :
 - Ne fais AUCUNE phrase d'introduction ni de conclusion (pas de "Bonjour", pas de "En tant que coach", pas de "Voici tes priorités"). Commence directement par le point 1.
@@ -830,7 +1133,7 @@ RÈGLES STRICTES DE FORMATAGE :
       if (isAnalysisCancelled) return;
 
       const model = modelsToTry[i];
-      aiFeedback.textContent = `Butch Harmon analyse tes 4 images (modèle : ${model})...`;
+      aiFeedback.textContent = `Le coach analyse tes 4 images (modèle : ${model})...`;
 
       const response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
@@ -847,7 +1150,8 @@ RÈGLES STRICTES DE FORMATAGE :
       if (!data.error && data.candidates && data.candidates.length > 0) {
         const cleanHtml = data.candidates[0].content.parts[0].text.replace(/```html|```/g, "").trim();
         aiFeedback.innerHTML = cleanHtml;
-        statusBar.textContent = "Diagnostic prêt !";
+        statusBar.textContent = "Diagnostic prêt et sauvegardé dans l'historique !";
+        saveSwingToHistory(metrics, base64Images, cleanHtml);
         return;
       }
 
@@ -879,6 +1183,140 @@ RÈGLES STRICTES DE FORMATAGE :
     currentAbortController = null;
   }
 }
+
+// 8. Gestion de l'historique local des captures et problèmes rencontrés
+function getSwingHistory() {
+  try {
+    return JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
+  } catch (e) {
+    return [];
+  }
+}
+
+function extractIssueTitles(feedbackHtml) {
+  const temp = document.createElement("div");
+  temp.innerHTML = feedbackHtml;
+  const headings = Array.from(temp.querySelectorAll("h3")).map(h => h.textContent.trim());
+  return headings.length > 0 ? headings : ["Analyse biomécanique enregistrée"];
+}
+
+function saveSwingToHistory(metrics, base64Images, feedbackHtml) {
+  const history = getSwingHistory();
+  const entry = {
+    id: Date.now(),
+    date: new Date().toLocaleString("fr-FR", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    }),
+    club: clubSelect.value,
+    handedness: handednessSelect.value === "right" ? "Droitier" : "Gaucher",
+    metrics,
+    issues: extractIssueTitles(feedbackHtml),
+    feedbackHtml,
+    images: base64Images
+  };
+
+  history.unshift(entry);
+  // Conserver les 15 dernières sessions pour éviter de saturer le localStorage
+  const trimmed = history.slice(0, 15);
+  try {
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch (e) {
+    // Si le stockage est plein, garder les 5 plus récents
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(trimmed.slice(0, 5)));
+    } catch (err) {}
+  }
+}
+
+function renderHistoryList() {
+  const history = getSwingHistory();
+  if (history.length === 0) {
+    historyList.innerHTML = `<p class="empty-history">Aucune analyse enregistrée pour le moment.</p>`;
+    return;
+  }
+
+  historyList.innerHTML = "";
+  history.forEach((item) => {
+    const card = document.createElement("div");
+    card.className = "history-item";
+    const issuesText = item.issues.join(" • ");
+    card.innerHTML = `
+      <div class="history-item-top">
+        <span>📅 ${item.date} — ${item.club}</span>
+        <span>${item.handedness}</span>
+      </div>
+      <div class="history-item-metrics">
+        Buste Adr/Imp : ${item.metrics.address.spineAngle}° / ${item.metrics.impact.spineAngle}° • Bras av. : ${item.metrics.top.leadArmAngle}° • Rot. ép. : ${item.metrics.top.shoulderTurn || 0}°
+      </div>
+      <div class="history-item-issues">⚠️ ${issuesText}</div>
+      <div class="history-item-actions">
+        <button class="history-load-btn" data-id="${item.id}">👁️ Revoir cette analyse</button>
+      </div>
+    `;
+    historyList.appendChild(card);
+  });
+
+  historyList.querySelectorAll(".history-load-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.getAttribute("data-id"));
+      const entry = getSwingHistory().find(h => h.id === id);
+      if (entry) {
+        loadHistoryEntry(entry);
+        historyModal.classList.add("hidden");
+      }
+    });
+  });
+}
+
+function loadHistoryEntry(entry) {
+  lastKeyframes = null; // Désactive le déplacement de balle sur une archive statique
+  const canvasIds = ["canvas-address", "canvas-top", "canvas-impact", "canvas-finish"];
+
+  entry.images.forEach((b64, idx) => {
+    if (!b64) return;
+    const canvas = document.getElementById(canvasIds[idx]);
+    const img = new Image();
+    img.onload = () => {
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+    };
+    img.src = "data:image/jpeg;base64," + b64;
+  });
+
+  document.getElementById("metrics-address").textContent =
+    `Buste: ${entry.metrics.address.spineAngle}° | Genou av.: ${entry.metrics.address.leadKneeAngle || "-"}°`;
+  document.getElementById("metrics-top").textContent =
+    `Bras av.: ${entry.metrics.top.leadArmAngle}° | Rot. ép.: ${entry.metrics.top.shoulderTurn || "-"}°`;
+  document.getElementById("metrics-impact").textContent =
+    `Buste: ${entry.metrics.impact.spineAngle}° | Genou av.: ${entry.metrics.impact.leadKneeAngle || "-"}°`;
+  document.getElementById("metrics-finish").textContent =
+    `Buste: ${entry.metrics.finish.spineAngle}° | Genou av.: ${entry.metrics.finish.leadKneeAngle || "-"}°`;
+
+  aiFeedback.innerHTML = entry.feedbackHtml;
+  resultsSection.classList.remove("hidden");
+  resultsSection.scrollIntoView({ behavior: "smooth" });
+  statusBar.textContent = `Archive chargée (${entry.date} — ${entry.club}).`;
+}
+
+btnHistory.addEventListener("click", () => {
+  renderHistoryList();
+  historyModal.classList.remove("hidden");
+});
+
+btnCloseHistory.addEventListener("click", () => {
+  historyModal.classList.add("hidden");
+});
+
+btnClearHistory.addEventListener("click", () => {
+  localStorage.removeItem(HISTORY_STORAGE_KEY);
+  renderHistoryList();
+});
 
 // Gestion de la modale Paramètres
 document.getElementById("btn-settings").addEventListener("click", () => {

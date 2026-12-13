@@ -15,7 +15,10 @@
   <!-- En-tête -->
   <header>
     <h1>⛳ GolfPro</h1>
-    <button id="btn-settings" class="icon-btn" title="Paramètres">⚙️</button>
+    <div class="header-actions">
+      <button id="btn-history" class="header-pill-btn" title="Historique des swings">📜 Historique</button>
+      <button id="btn-settings" class="icon-btn" title="Paramètres">⚙️</button>
+    </div>
   </header>
 
   <!-- Modale Paramètres (Clé API Gemini + Latéralité + Clubs) -->
@@ -50,16 +53,18 @@
     </div>
   </div>
 
-  <!-- Modale de confirmation après capture vidéo -->
-  <div id="review-modal" class="modal hidden">
-    <div class="modal-content">
-      <h2>✅ Capture terminée !</h2>
-      <p class="modal-desc">
-        Souhaites-tu transmettre ce swing pour l'analyse biomécanique et IA, ou refaire la prise ?
-      </p>
+  <!-- Modale Historique des captures -->
+  <div id="history-modal" class="modal hidden">
+    <div class="modal-content history-modal-content">
+      <div class="modal-header-row">
+        <h2>📜 Historique des swings</h2>
+        <button id="btn-clear-history" class="mini-danger-btn" title="Vider l'historique">🗑️ Vider</button>
+      </div>
+      <div id="history-list" class="history-list">
+        <p class="empty-history">Aucune analyse enregistrée pour le moment.</p>
+      </div>
       <div class="modal-actions">
-        <button id="btn-confirm-send" class="primary-btn">🚀 Transmettre</button>
-        <button id="btn-retry-capture" class="secondary-btn">🔄 Réessayer</button>
+        <button id="btn-close-history" class="secondary-btn">Fermer</button>
       </div>
     </div>
   </div>
@@ -68,13 +73,19 @@
   <main>
     <div class="camera-container">
       <video id="camera-stream" autoplay playsinline muted></video>
-      <video id="playback-video" class="hidden" playsinline muted preload="auto"></video>
+      <!-- Calque squelette biomécanique en direct -->
+      <canvas id="live-skeleton-canvas" class="live-canvas"></canvas>
+      <!-- Vidéo de prévisualisation avec contrôles natifs -->
+      <video id="playback-video" class="hidden" playsinline controls preload="auto"></video>
       
       <!-- Gabarit de cadrage visuel -->
       <div id="framing-guide" class="overlay-guide">
         <div class="guide-box">Place ton corps ici</div>
         <div class="ball-circle" aria-hidden="true"></div>
       </div>
+
+      <!-- Indicateur de progression Auto-Adresse -->
+      <div id="address-lock-badge" class="address-badge hidden">🎯 Position d'adresse détectée...</div>
 
       <!-- Compte à rebours géant (7 secondes) -->
       <div id="countdown-overlay" class="countdown hidden">7</div>
@@ -85,16 +96,31 @@
     <!-- Barre d'état / chargement -->
     <div id="status-bar" class="status-bar">Initialisation de la caméra...</div>
 
+    <!-- Panneau de validation en prévisualisation (sans cacher la vidéo) -->
+    <div id="preview-actions" class="preview-bar hidden">
+      <p>🎬 Prévisualisation de la capture : vérifie ton swing avant de lancer l'analyse.</p>
+      <div class="preview-btns">
+        <button id="btn-confirm-send" class="primary-btn">🚀 Analyser ce swing</button>
+        <button id="btn-retry-capture" class="secondary-btn">🔄 Refaire la prise</button>
+      </div>
+    </div>
+
     <!-- Contrôles principaux -->
     <div class="controls">
+      <button id="btn-stop-record" class="danger-btn hidden">⏹️ Arrêter la capture</button>
       <button id="btn-stop-analysis" class="danger-btn hidden">🛑 Stopper l'analyse</button>
       <button id="btn-reanalyze" class="reanalyze-btn hidden">🔁 Relancer l'analyse</button>
-      <button id="btn-switch-cam" class="secondary-btn">🔄 Caméra Avant/Arrière</button>
+      
+      <button id="btn-auto-address" class="auto-btn">🤖 Auto-Adresse : OFF</button>
       <button id="btn-record" class="primary-btn">🎬 Filmer (Retardateur 7s)</button>
-      <label for="file-upload" class="secondary-btn file-label">
-        📁 Importer vidéo
-        <input type="file" id="file-upload" accept="video/*" hidden />
-      </label>
+      
+      <div class="controls-row">
+        <button id="btn-switch-cam" class="secondary-btn">🔄 Caméra Avant/Arrière</button>
+        <label for="file-upload" class="secondary-btn file-label">
+          📁 Importer vidéo
+          <input type="file" id="file-upload" accept="video/*" hidden />
+        </label>
+      </div>
     </div>
 
     <!-- Zone des résultats d'analyse -->
